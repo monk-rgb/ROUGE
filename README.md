@@ -18,6 +18,12 @@ This local prototype collects public news through eight RSS feeds and the public
    .\.venv\Scripts\Activate.ps1
    ```
 
+   To install dependencies for all optional features (including plate reading, face search, Visual Forensics, and officer tracking), run:
+
+   ```powershell
+   python -m pip install -r requirements.txt
+   ```
+
 4. Create the local configuration file:
 
    ```powershell
@@ -154,7 +160,7 @@ Workflow:
 
 ### Optional dependencies and capabilities
 
-The base service needs no third-party packages. Visual Forensics uses Pillow and numpy for real analysis; OpenCV enables real face/eye detection, and Tesseract enables OCR. Install the optional set with `pip install -r requirements-vf.txt`. When a capability is unavailable the module reports it as **unsupported** instead of fabricating output — this is by design. Face/eye cascades are vendored under `data/vf_models/` (provenance and licensing in that folder's README). AI super-resolution (Real-ESRGAN) is intentionally **not** installed by default; the clarity engine offers Lanczos resampling and states that resampling does not recover information that was never captured.
+The base service needs no third-party packages. Visual Forensics uses Pillow and numpy for real analysis; OpenCV enables real face/eye detection, and Tesseract enables OCR. Install the optional set with `pip install -r requirements-vf.txt`, or install dependencies for every optional feature with `pip install -r requirements.txt`. The Python `pytesseract` package does not install the Tesseract executable; install that separately on the host if OCR is required. When a capability is unavailable the module reports it as **unsupported** instead of fabricating output — this is by design. Face/eye cascades are vendored under `data/vf_models/` (provenance and licensing in that folder's README). AI super-resolution (Real-ESRGAN) is intentionally **not** installed by default; the clarity engine offers Lanczos resampling and states that resampling does not recover information that was never captured.
 
 ### Safety and evidentiary boundaries
 

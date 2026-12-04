@@ -1,0 +1,3 @@
+# Combined dependencies for all optional ROUGE application features.
+-r requirements-officer-tracking.txt
+-r requirements-vf.txt
