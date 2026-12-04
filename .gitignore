@@ -1,7 +1,7 @@
 .env
 cameras.json
 .venv/
-.venv-*/
+.venv*/
 __pycache__/
 .pytest_cache/
 node_modules/
@@ -16,4 +16,8 @@ data/vf_evidence/
 tests/tmp/
 tests/tmp_*.js
 tests/tmp_*.mjs
+tests/tmp_*.py
 vf_test_out.txt
+# Local QA screenshots and duplicate model downloads are never part of the app.
+qa_*.png
+* (3).pt

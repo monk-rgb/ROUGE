@@ -52,7 +52,8 @@ The active RSS feeds are Punch, Vanguard, Premium Times, Channels TV, Daily Trus
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `NSP_PORT` | `8765` | Local HTTP port. |
+| `NSP_PORT` | `8765` | Local HTTP port. When the host injects `PORT` (Render, Fly, Cloud Run), `PORT` takes precedence and the service binds `0.0.0.0`. |
+| `NSP_BIND_HOST` | `127.0.0.1`, or `0.0.0.0` when `PORT` is set | Explicit listen address override. |
 | `NSP_DB_PATH` | `nsp_early_warning.sqlite3` in the project directory | SQLite file for fetched articles, saved workspace records, link-analysis data, and append-only audit events. Relative paths are resolved from the project directory. |
 | `NSP_SMTP_HOST` | empty | SMTP server used to deliver family email verification codes. |
 | `NSP_SMTP_PORT` | `587` | SMTP server port. |
@@ -67,7 +68,9 @@ The active RSS feeds are Punch, Vanguard, Premium Times, Channels TV, Daily Trus
 | `NSP_TRACKING_ADMIN_SERVICE_NUMBERS` | empty | Comma-separated existing, approved official service numbers allowed to manage tracking accounts. |
 | `NSP_TRACKING_SUPERVISOR_SERVICE_NUMBERS` | empty | Comma-separated existing, approved official service numbers allowed to view on-duty locations and SOS alerts. |
 | `NSP_TRACKING_CONTROL_ROOM_SMS_NUMBER` | empty | Optional Control Room SMS number used by the work-phone SOS fallback. |
-| `NSP_TRACKING_TRUST_PROXY_TLS` | `false` | Set to `true` only when a trusted local reverse proxy terminates HTTPS and forwards `X-Forwarded-Proto: https`. |
+| `NSP_TRACKING_TRUST_PROXY_TLS` | `false` | Set to `true` when a reverse proxy terminates HTTPS and forwards `X-Forwarded-Proto: https`. Required for officer tracking behind a PaaS router. |
+| `NSP_TRUST_PROXY_TLS` | unset | Accepted synonym for `NSP_TRACKING_TRUST_PROXY_TLS`. |
+| `NSP_TRUSTED_PROXY_HOSTS` | empty | Comma-separated proxy addresses allowed to assert `X-Forwarded-Proto`. When empty, any peer passing the TLS settings is trusted; set it to the platform proxy range to block header spoofing. |
 
 Citizen records created in the app, notes, case links, access requests, approved official accounts, and audit activity are saved to this local SQLite database. Official passcodes are stored as salted PBKDF2 hashes; the submitted profile photo is retained for supervisor review. Keep using the same database file to return to the same records. This prototype stores synthetic data only; back up the database file if you need to preserve it when moving the project.
 
@@ -115,13 +118,33 @@ To enable Meta sources, create/configure a Meta developer app and obtain a **Pag
 
 After adding or changing credentials, restart `early_warning_service.py`; configured sources are fetched automatically, and their health appears in the source-status checklist. Do not paste credentials into chat, source code, or a committed file. If no approved credentials are configured, the public RSS/GDELT sources continue to work as before.
 
+## Deploying to Render
+
+`render.yaml` defines the web service. The three dashboard fields are:
+
+| Field | Value |
+|---|---|
+| Root Directory | *(blank — the app is at the repository root)* |
+| Build Command | `pip install -r requirements-officer-tracking.txt` |
+| Start Command | `python early_warning_service.py` |
+
+Use the trimmed requirements file, not `requirements.txt`: PaddlePaddle, Ultralytics, DeepFace and TensorFlow exceed a small instance's build time and memory. Without them Visual Forensics, Face search and the plate reader report **unsupported** by design; the base service and officer tracking still run.
+
+Render injects `PORT`; the service reads it and binds `0.0.0.0` automatically. Set `NSP_TRACKING_TRUST_PROXY_TLS=true` so officer tracking accepts requests forwarded by Render's HTTPS proxy, and set `NSP_TRACKING_JWT_SECRET` plus the admin/supervisor service-number lists in the dashboard. `NSP_DB_PATH` defaults to a file in the project directory, which is **ephemeral** on Render: a redeploy discards cases and audit history unless a persistent disk is mounted and `NSP_DB_PATH` points into it.
+
+Then deploy with a normal push:
+
+```powershell
+git push origin main
+```
+
 ## Source and safety limits
 
 Only public RSS/GDELT data and API content permitted by the credentials are fetched. The service does not scrape websites or collect social account handles or profile photos. Social posts are unverified leads, not confirmed incidents; social-only alerts are labelled accordingly, and High-confidence alerts still require analyst review. Source outages are reported instead of being masked. The pipeline performs language estimation, Nigerian state/LGA extraction, event classification, content-level duplicate clustering, confidence scoring, and human review gating for High-confidence alerts.
 
 The gazetteer contains 37 state/FCT entries and 774 LGA names. It is the MIT-licensed `lgas.json` dataset from [temikeezy/nigeria-geojson-data](https://github.com/temikeezy/nigeria-geojson-data), pinned to commit `3cd13e6088bf72b0873d7d6fa7cf4cf0294ad9a6`; the accompanying license is in `data/LICENSE-nigeria-geojson-data.txt`. It is not an official government boundary certification and should be verified against an authorised reference before operational use.
 
-**Prototype security boundary:** the HTTP service binds to loopback. Its supervisor review checkbox and `X-NSP-Supervisor` demo header are not authentication or production authorization. The fingerprint scan is simulated and does not capture or verify a biometric template. Do not expose the service to a network or use real credentials, biometrics, citizen, or security data. Production requires server-side identity and role enforcement, TLS, managed secrets, reviewed source licences, durable immutable auditing, and operational analyst controls.
+**Prototype security boundary:** the HTTP service binds to loopback by default and to all interfaces only when a hosting platform supplies `PORT` or `NSP_BIND_HOST` is set. Its supervisor review checkbox and `X-NSP-Supervisor` demo header are not authentication or production authorization. The fingerprint scan is simulated and does not capture or verify a biometric template. Do not expose the service to a network or use real credentials, biometrics, citizen, or security data. Production requires server-side identity and role enforcement, TLS, managed secrets, reviewed source licences, durable immutable auditing, and operational analyst controls.
 
 ## Link analysis prototype
 

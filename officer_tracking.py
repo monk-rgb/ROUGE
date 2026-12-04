@@ -265,19 +265,43 @@ def _send(handler: Any, status: int, payload: dict[str, Any]) -> None:
     handler._json(status, payload)
 
 
+def _trusted_proxy_hosts() -> set[str]:
+    """Forwarding proxy addresses that may assert X-Forwarded-Proto for us."""
+    configured = os.environ.get("NSP_TRUSTED_PROXY_HOSTS", "")
+    return {part.strip() for part in configured.split(",") if part.strip()}
+
+
 def _require_secure_request(handler: Any) -> bool:
-    """Allow localhost development or an explicitly trusted local TLS proxy."""
+    """Allow localhost development or a trusted reverse proxy that terminates TLS.
+
+    Behind a PaaS router (Render, Fly, Cloud Run) the peer address is the proxy,
+    never loopback, so the proxy check must not require a loopback peer. Instead it
+    requires (a) NSP_TRUST_PROXY_TLS=true, (b) the first X-Forwarded-Proto value to
+    be https, and (c) the peer to be a configured NSP_TRUSTED_PROXY_HOSTS entry when
+    that list is set. Leaving the list empty trusts any Peer that passes (a) and (b);
+    set it to the platform's proxy range to close off header spoofing.
+    """
     try:
-        peer_is_loopback = ipaddress.ip_address(handler.client_address[0]).is_loopback
+        peer = str(ipaddress.ip_address(handler.client_address[0]))
     except (ValueError, IndexError):
-        peer_is_loopback = False
+        peer = ""
+    peer_is_loopback = False
+    if peer:
+        try:
+            peer_is_loopback = ipaddress.ip_address(peer).is_loopback
+        except ValueError:
+            peer_is_loopback = False
     host = handler.headers.get("Host", "").split(":", 1)[0].strip("[]").casefold()
     host_is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+    forwarded_proto = (
+        handler.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().casefold()
+    )
+    trusted = _trusted_proxy_hosts()
+    proxy_is_trusted = not trusted or peer in trusted
     trusted_proxy_tls = (
         os.environ.get("NSP_TRACKING_TRUST_PROXY_TLS", "").casefold() == "true"
-        and handler.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().casefold() == "https"
-        and peer_is_loopback
-    )
+        or os.environ.get("NSP_TRUST_PROXY_TLS", "").casefold() == "true"
+    ) and forwarded_proto == "https" and bool(peer) and proxy_is_trusted
     if (peer_is_loopback and host_is_loopback) or trusted_proxy_tls:
         return True
     _send(handler, 403, {"error": "Officer tracking requires HTTPS."})

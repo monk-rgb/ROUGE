@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: rouge
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements-officer-tracking.txt
+    startCommand: python early_warning_service.py
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      # Render sets PORT itself; early_warning_service.py reads it when NSP_PORT
+      # is unset and binds 0.0.0.0 because PORT is present.
+      - key: NSP_DB_PATH
+        value: /var/data/nsp_early_warning.sqlite3
+      - key: NSP_TRACKING_TRUST_PROXY_TLS
+        value: "true"
+      - key: NSP_TRACKING_JWT_SECRET
+        generateValue: true
+      # Set these in the dashboard after the first deploy: comma-separated service
+      # numbers for the admin and supervisor tracking roles.
+      - key: NSP_TRACKING_ADMIN_SERVICE_NUMBERS
+        sync: false
+      - key: NSP_TRACKING_SUPERVISOR_SERVICE_NUMBERS
+        sync: false

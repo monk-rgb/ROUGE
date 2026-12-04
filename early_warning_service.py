@@ -75,7 +75,7 @@ def load_local_environment() -> None:
         key, separator, value = line.partition("=")
         key = key.strip()
         allowed_keys = {
-            "NSP_PORT", "NSP_DB_PATH", "NSP_SMTP_HOST", "NSP_SMTP_PORT",
+            "NSP_PORT", "NSP_BIND_HOST", "NSP_DB_PATH", "NSP_SMTP_HOST", "NSP_SMTP_PORT",
             "NSP_SMTP_USERNAME", "NSP_SMTP_PASSWORD", "NSP_SMTP_FROM",
             "NSP_SMTP_USE_SSL", "NSP_SMTP_USE_STARTTLS",
             "NSP_X_BEARER_TOKEN", "NSP_META_PAGE_ACCESS_TOKEN",
@@ -83,6 +83,7 @@ def load_local_environment() -> None:
             "NSP_TRACKING_JWT_SECRET", "NSP_TRACKING_ADMIN_SERVICE_NUMBERS",
             "NSP_TRACKING_SUPERVISOR_SERVICE_NUMBERS",
             "NSP_TRACKING_CONTROL_ROOM_SMS_NUMBER", "NSP_TRACKING_TRUST_PROXY_TLS",
+            "NSP_TRUST_PROXY_TLS",
         }
         if not separator or key not in allowed_keys:
             raise ValueError(f"Invalid .env entry on line {line_number}; unsupported configuration key.")
@@ -91,7 +92,15 @@ def load_local_environment() -> None:
 
 
 load_local_environment()
-PORT = int(os.environ.get("NSP_PORT", "8765"))
+# A PaaS host (Render, Fly, Cloud Run) injects the public port as $PORT, and that is
+# authoritative: a stray NSP_PORT from a copied .env must not shadow it. NSP_PORT is
+# the local override and applies only when $PORT is absent.
+PORT = int(os.environ.get("PORT") or os.environ.get("NSP_PORT") or "8765")
+# Bind address. Loopback is the safe local default; any externally-reachable port
+# (i.e. $PORT is set) binds all interfaces so the platform router can reach it.
+BIND_HOST = os.environ.get("NSP_BIND_HOST", "")
+if not BIND_HOST:
+    BIND_HOST = "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"
 SMTP_HOST = os.environ.get("NSP_SMTP_HOST", "")
 SMTP_PORT = int(os.environ.get("NSP_SMTP_PORT", "587"))
 SMTP_USERNAME = os.environ.get("NSP_SMTP_USERNAME", "")
@@ -3274,8 +3283,8 @@ def main() -> None:
     threading.Thread(target=officer_tracking.retention_loop, daemon=True).start()
     worker = threading.Thread(target=pipeline_loop, daemon=True)
     worker.start()
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"NSP prototype backend listening on http://127.0.0.1:{PORT}", flush=True)
+    server = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
+    print(f"NSP prototype backend listening on http://{BIND_HOST}:{PORT}", flush=True)
     print(f"Connector interval: {PIPELINE_INTERVAL_SECONDS // 60} minutes", flush=True)
     server.serve_forever()
 
