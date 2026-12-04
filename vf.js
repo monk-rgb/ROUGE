@@ -808,6 +808,7 @@ function vfReportPanel() {
         <strong>Reviewer notes:</strong> ${esc(report.reviewerNotes || "—")}</div>
       <div class="vf-metric amber">${esc(report.limitationsStatement)}</div>
       <div class="vf-metric">${esc(report.admissibility)}</div>
+      <button class="btn small secondary" data-vf-add-report>Add result to case</button>
     </div>` : ""}
   </div>`;
 }
@@ -1113,6 +1114,13 @@ function vfBindGlobalActions() {
 
   // --- Report wiring
   handler("[data-vf-report-generate]", "click", vfGenerateReport);
+  handler("[data-vf-add-report]", "click", () => {
+    const report = vfSetup().reportPreview;
+    if (!report || typeof window.addToolResultToCase !== "function") return;
+    const sections = report.sections.map(section => `${section.image.filename}: ${section.findings.length} finding(s)${section.findings.slice(0, 10).map(finding => `\n- ${finding.title} [${finding.reviewStatus}] · ${finding.confidenceLabel}`).join("")}`).join("\n");
+    const summary = `Report ${report.reportId}\nCase reference on report: ${report.caseRef}\nAnalyst: ${report.analyst}; reviewer: ${report.reviewer || "Not provided"}\n${sections}\nReviewer notes: ${report.reviewerNotes || "None"}\n${report.limitationsStatement}`;
+    window.addToolResultToCase("AI Visual Forensics", summary).catch(error => toast(error.message, true));
+  });
   handler("[data-vf-report-print]", "click", () => {
     const vf2 = vfSetup();
     if (!vf2.reportPreview) return;

@@ -18,13 +18,26 @@ numpy>=1.26
 # (Apache 2.0 license, ~40-45 MB wheel). Use the 4.x line: OpenCV 5.x moved the
 # classic CascadeClassifier API out of the default namespace. The cascade XMLs
 # are vendored under data/vf_models/ (see that README for provenance).
+# are vendored under data/vf_models/ (see that README for provenance).
 opencv-python-headless>=4.8,<5
 
-# --- Optional: text/OCR extraction ---------------------------------------------
-# Used by Visual Forensics OCR and Number Plate Reader video search.
-# pytesseract is only a wrapper; it needs the Tesseract engine installed
-# separately (Apache 2.0). Without the engine, OCR is reported as unsupported.
+# --- Optional: Visual Forensics OCR --------------------------------------------
+# Used by Visual Forensics readable-text extraction only. Plate searches use
+# PaddleOCR below instead.
 pytesseract>=0.3.10
+
+# --- Optional: Number Plate Reader ----------------------------------------------
+# YOLOv8 plate localization and PaddleOCR text recognition. The plate weights
+# are supplied as plate_segment_nigeria.pt in the project root.
+ultralytics>=8.2,<9
+paddleocr>=2.7,<3
+paddlepaddle>=2.6,<3
+
+# --- Optional: synthetic-dataset face search -----------------------------------
+# The bundled YOLOv8n-Face model can be overridden with ROUGE_FACE_YOLO_MODEL.
+# DeepFace model backends and TensorFlow wheels vary by platform.
+deepface>=0.0.93
+faiss-cpu>=1.8.0
 
 # --- Optional: AI super-resolution ---------------------------------------------
 # Real-ESRGAN is NOT installed by default: it requires large model weights,

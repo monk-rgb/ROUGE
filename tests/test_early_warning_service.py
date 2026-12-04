@@ -314,6 +314,28 @@ class EarlyWarningPipelineTests(unittest.TestCase):
                 finally:
                     connection.close()
 
+    def test_officer_case_accepts_custom_type_and_partial_details(self):
+        case = service._normalise_case_payload({
+            "caseType": "Vehicle theft",
+            "person": {}, "location": {}, "circumstances": {},
+            "reporter": {}, "consent": {}, "photos": [],
+        }, family=False)
+        self.assertEqual(case["caseType"], "Vehicle theft")
+        self.assertEqual(case["person"]["fullName"], "")
+        self.assertEqual(case["photos"], [])
+        self.assertEqual(case["location"]["accuracy"], "unsure")
+
+    def test_family_case_still_requires_supported_type_and_complete_report(self):
+        with self.assertRaisesRegex(ValueError, "supported missing-person case type"):
+            service._normalise_case_payload({"caseType": "Vehicle theft"}, family=True)
+
+        with self.assertRaisesRegex(ValueError, "Upload between one and five recent photos"):
+            service._normalise_case_payload({
+                "caseType": "Missing person",
+                "person": {}, "location": {}, "circumstances": {},
+                "reporter": {}, "consent": {}, "photos": [],
+            }, family=True)
+
 
 if __name__ == "__main__":
     unittest.main()

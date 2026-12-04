@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07130e">
+  <meta name="description" content="Consent-based officer shift check-in and safety location sharing.">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/assets/officer-tracking-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/officer_tracking.css">
+  <title>Officer Shift Tracker</title>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">ROUGE <span>OFFICER SAFETY</span></a>
+    <span class="secure-mark">WORK PHONES · SHIFT-BOUND · CONSENT REQUIRED</span>
+  </header>
+  <main id="tracking-app" class="page">
+    <p class="muted">Loading officer tracking…</p>
+  </main>
+  <footer>
+    Keep this app open and visible during a shift. Mobile browsers may suspend GPS while the app is backgrounded.
+    Location is sent only after consent and only while the server records the shift as active.
+  </footer>
+  <script src="/officer_tracking.js"></script>
+</body>
+</html>

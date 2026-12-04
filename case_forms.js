@@ -34,15 +34,16 @@
       <div class="field ${options.full ? "full" : ""}">
         <label for="${id(name)}">${label}${options.sensitive ? ` <span class="case-sensitive">SENSITIVE</span>` : ""}</label>
         ${options.textarea
-          ? `<textarea id="${id(name)}" maxlength="${options.maxlength || 1200}" ${options.required ? "required" : ""} placeholder="${options.placeholder || ""}"></textarea>`
-          : `<input id="${id(name)}" type="${options.type || "text"}" maxlength="${options.maxlength || 240}" ${options.required ? "required" : ""} ${options.attrs || ""} placeholder="${options.placeholder || ""}">`}
+          ? `<textarea id="${id(name)}" maxlength="${options.maxlength || 1200}" ${options.required && family ? "required" : ""} placeholder="${options.placeholder || ""}"></textarea>`
+          : `<input id="${id(name)}" type="${options.type || "text"}" maxlength="${options.maxlength || 240}" ${options.required && family ? "required" : ""} ${options.attrs || ""} placeholder="${options.placeholder || ""}">`}
       </div>`;
     return `
       <form id="${id("case-report-form")}" class="panel-body case-form" data-case-prefix="${prefix}" data-family="${family}">
         <div class="form-grid">
           <div class="field"><label for="${id("case-type")}">Case type</label><select id="${id("case-type")}">
-            <option>Missing person</option><option>Suspected kidnapping</option><option>Abduction of a minor</option>
+            <option>Missing person</option><option>Suspected kidnapping</option><option>Abduction of a minor</option>${family ? "" : `<option value="__other__">Other</option>`}
           </select></div>
+          ${family ? "" : `<div class="field" id="${id("custom-case-type-field")}" hidden><label for="${id("custom-case-type")}">Other case type</label><input id="${id("custom-case-type")}" maxlength="60" placeholder="Enter case type"></div>`}
           ${field("full-name", "Person's full name", { required:true })}
           ${listInput(id("other-names"), "Other names", "One or more names separated by commas")}
           ${field("age", "Age", { type:"number", attrs:'min="0" max="120" inputmode="numeric"', placeholder:"Enter age or date of birth" })}
@@ -56,8 +57,8 @@
           ${field("nin", "NIN · optional", { maxlength:32 })}
           ${family ? field("ransom", "Ransom demand", { textarea:true, full:true, sensitive:true }) : ""}
           <div class="field full"><label for="${id("photos")}">Recent photos · upload 1–5</label>
-            <input id="${id("photos")}" type="file" accept="image/png,image/jpeg,image/webp" multiple required>
-            <span class="muted">Clear, recent photos: front-facing, well lit, no sunglasses. Each image max 2 MB.</span>
+            <input id="${id("photos")}" type="file" accept="image/png,image/jpeg,image/webp" multiple ${family ? "required" : ""}>
+            <span class="muted">${family ? "Required: upload 1–5 clear, recent photos. Each image max 2 MB." : "Optional: upload up to 5 clear, recent photos. Each image max 2 MB."}</span>
             <div id="${id("photo-preview")}" class="case-photo-grid"></div>
             <div id="${id("photo-checks")}" class="case-photo-checks" role="status" aria-live="polite">Photo checks will appear here. These checks assess image quality only; they do not identify a person.</div>
           </div>
@@ -84,8 +85,8 @@
           <input type="hidden" id="${id("verification-token")}">
         </div></div>` : ""}
         <div class="case-consent">
-          <label><input id="${id("consent-accurate")}" type="checkbox" required> I confirm the information is accurate to the best of my knowledge.</label>
-          <label><input id="${id("consent-authorised")}" type="checkbox" required> I am authorised to make this report and consent to its use for locating the person.</label>
+          <label><input id="${id("consent-accurate")}" type="checkbox" ${family ? "required" : ""}> I confirm the information is accurate to the best of my knowledge.</label>
+          <label><input id="${id("consent-authorised")}" type="checkbox" ${family ? "required" : ""}> I am authorised to make this report and consent to its use for locating the person.</label>
           <label><input id="${id("consent-adult")}" type="checkbox"> For an adult: I am reporting on their behalf and understand it may be closed if they are found safe and do not want contact.</label>
         </div>
         <label class="case-honeypot" aria-hidden="true">Leave this field empty<input id="${id("website")}" tabindex="-1" autocomplete="off"></label>
@@ -145,7 +146,9 @@
     const id = name => `${prefix}-${name}`;
     const photoInput = document.getElementById(id("photos"));
     const photos = [...(photoInput?.files || [])];
-    if (!photos.length || photos.length > 5) throw new Error("Upload between one and five recent photos.");
+    const form = document.getElementById(`${prefix}-case-report-form`);
+    const family = form.dataset.family === "true";
+    if (photos.length > 5 || family && !photos.length) throw new Error("Upload between one and five recent photos.");
     if (photos.some(file => !["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 2 * 1024 * 1024)) {
       throw new Error("Each photo must be PNG, JPEG, or WebP and no larger than 2 MB.");
     }
@@ -160,9 +163,8 @@
     const list = name => value(name).split(/[,\n]/).map(item => item.trim()).filter(Boolean);
     const age = value("age");
     const dob = value("dob");
-    if ((!age && !dob) || (age && dob)) throw new Error("Enter either age or date of birth.");
+    if (family && (!age && !dob) || age && dob) throw new Error("Enter either age or date of birth.");
     const lat = value("latitude"), lon = value("longitude");
-    const family = document.getElementById(`${prefix}-case-report-form`).dataset.family === "true";
     const adultOnBehalf = document.getElementById(id("consent-adult")).checked;
     const effectiveAge = age ? Number(age) : dob ? (() => {
       const birth = new Date(`${dob}T00:00:00`);
@@ -175,7 +177,8 @@
       throw new Error("For an adult, confirm you are reporting on their behalf.");
     }
     return {
-      caseType:document.getElementById(id("case-type")).value,
+      caseType:document.getElementById(id("case-type")).value === "__other__"
+        ? value("custom-case-type") : document.getElementById(id("case-type")).value,
       person:{
         fullName:value("full-name"), otherNames:list("other-names"), age:age ? Number(age) : null,
         dateOfBirth:dob, sex:document.getElementById(id("sex")).value, height:value("height"),
@@ -202,6 +205,18 @@
       website:value("website"),
       verificationToken:family ? value("verification-token") : ""
     };
+  }
+
+  function bindCaseType(prefix) {
+    const select = document.getElementById(`${prefix}-case-type`);
+    const customField = document.getElementById(`${prefix}-custom-case-type-field`);
+    if (!select || !customField) return;
+    const update = () => {
+      customField.hidden = select.value !== "__other__";
+      document.getElementById(`${prefix}-custom-case-type`)?.toggleAttribute("required", select.value === "__other__");
+    };
+    select.addEventListener("change", update);
+    update();
   }
 
   async function initMap(prefix) {
@@ -305,5 +320,5 @@
     });
   }
 
-  window.CaseManagementForms = { render, read, initMap, renderCaseMap, bindPhotoChecks };
+  window.CaseManagementForms = { render, read, initMap, renderCaseMap, bindPhotoChecks, bindCaseType };
 })();

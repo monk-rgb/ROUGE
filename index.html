@@ -640,6 +640,44 @@
     .plate-match img { width:100%; max-height:220px; object-fit:contain; border:1px solid var(--line); background:#04170c; }
     .plate-result-message { border-left:3px solid var(--olive); background:#0b2415; padding:12px; }
     @media (max-width: 760px) { .plate-reader-layout, .plate-match { grid-template-columns:1fr; } }
+    .face-search-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(280px,1fr); gap:12px; align-items:start; }
+    .face-search-form { display:grid; gap:14px; }
+    .face-camera { width:100%; max-height:360px; background:#04170c; object-fit:contain; }
+    .face-scan-stage { position:relative; display:grid; min-height:180px; place-items:center; overflow:hidden; border:1px solid #168b68; background:radial-gradient(ellipse at center,#073423 0,#04170c 72%); }
+    .face-query-preview { display:block; width:100%; max-height:360px; object-fit:contain; border:0; background:#04170c; }
+    .face-scan-overlay { position:absolute; inset:12px; overflow:hidden; pointer-events:none; }
+    .face-scan-overlay::before { position:absolute; inset:0; content:""; background:linear-gradient(180deg,transparent 48%,#35e8ff20 49%,#57ffcf88 50%,#35e8ff20 51%,transparent 52%); opacity:0; }
+    .face-scan-stage.is-scanning .face-scan-overlay::before { opacity:1; animation:face-scan-sweep 2.2s ease-in-out infinite; }
+    .face-scan-corner { position:absolute; width:20px; height:20px; border-color:#4cebd3; border-style:solid; filter:drop-shadow(0 0 5px #21e8d0); }
+    .face-scan-corner:nth-child(1) { top:0; left:0; border-width:2px 0 0 2px; }
+    .face-scan-corner:nth-child(2) { top:0; right:0; border-width:2px 2px 0 0; }
+    .face-scan-corner:nth-child(3) { right:0; bottom:0; border-width:0 2px 2px 0; }
+    .face-scan-corner:nth-child(4) { bottom:0; left:0; border-width:0 0 2px 2px; }
+    .face-scan-stage.is-scanning .face-scan-corner { animation:face-corner-pulse 1.2s ease-in-out infinite alternate; }
+    .face-scan-readout { position:absolute; right:8px; bottom:8px; padding:5px 8px; color:#8efbe2; background:#03120dd9; border:1px solid #168b68; font-size:9px; letter-spacing:.12em; }
+    .face-analysis-activity { display:flex; align-items:center; gap:9px; padding:10px 12px; border-left:2px solid #35e8bf; color:#8efbe2; background:#061b14; font-size:10px; letter-spacing:.1em; }
+    .face-analysis-dot { width:8px; height:8px; flex:none; border-radius:50%; background:#4cebd3; box-shadow:0 0 10px #4cebd3; animation:face-dot-pulse 1s ease-in-out infinite alternate; }
+    .face-analysis-track { position:relative; height:3px; flex:1; overflow:hidden; background:#123c2d; }
+    .face-analysis-track::after { position:absolute; inset:0 auto 0 -35%; width:35%; content:""; background:linear-gradient(90deg,transparent,#4cebd3,transparent); animation:face-analysis-sweep 1.3s linear infinite; }
+    .face-search-match { animation:face-result-appear .45s ease both; }
+    .face-search-match:nth-child(2) { animation-delay:.1s; }
+    .face-search-match:nth-child(3) { animation-delay:.2s; }
+    @keyframes face-scan-sweep { from { transform:translateY(-55%); } to { transform:translateY(55%); } }
+    @keyframes face-corner-pulse { to { opacity:.45; } }
+    @keyframes face-dot-pulse { to { opacity:.35; transform:scale(.75); } }
+    @keyframes face-analysis-sweep { to { left:110%; } }
+    @keyframes face-result-appear { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:translateY(0); } }
+    .face-search-match { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; padding:12px 0; border-top:1px solid var(--line); }
+    .face-search-match.has-photo { justify-content:flex-start; align-items:center; }
+    .face-search-candidate-photo { width:76px; height:88px; flex:none; object-fit:cover; border:1px solid #35e8bf; background:#04170c; box-shadow:0 0 12px #21e8d044; }
+    .face-search-match-details { flex:1; min-width:180px; }
+    .face-search-score { color:var(--olive); font:700 20px var(--display); }
+    @media (max-width: 760px) { .face-search-layout { grid-template-columns:1fr; } }
+    @media (prefers-reduced-motion: reduce) {
+      .face-scan-stage.is-scanning .face-scan-overlay::before,
+      .face-scan-stage.is-scanning .face-scan-corner,
+      .face-analysis-dot, .face-analysis-track::after, .face-search-match { animation:none; }
+    }
   </style>
 </head>
 <body>
@@ -749,7 +787,17 @@
     state.plateSearch = {
       capability:null, capabilityLoading:false, capabilityError:"",
       jobId:"", status:"", progress:0, processedFrames:0, totalFrames:0,
-      plate:"", location:"", matches:[], error:"", busy:false, polling:false, filename:""
+      yoloDetections:0, ocrReadDetections:0,
+      plate:"", location:"", matches:[], error:"", busy:false, polling:false, filename:"",
+      retryHigherRate:false
+    };
+    state.cameraTest = {
+      cameras:[], loaded:false, loading:false, selectedId:"", testing:false, status:"", message:""
+    };
+    state.faceSearch = {
+      capability:null, capabilityLoading:false, capabilityError:"",
+      frameNumber:0, image:"", filename:"", result:null, error:"",
+      busy:false, cameraStream:null
     };
     const app = document.getElementById("app");
     const modalRoot = document.getElementById("modal-root");
@@ -771,6 +819,7 @@
       if (response.status === 401) {
         // The session token has expired or been revoked: drop back to the sign-in screen
         // instead of leaving every tool request failing silently.
+        stopFaceCamera();
         state.official = null; state.authToken = ""; state.page = "home"; renderAuth();
       }
       const body = await response.json().catch(() => ({}));
@@ -966,6 +1015,7 @@
               </form>`}
           </div>
           <p class="family-portal-entry">Looking for someone? <a href="/family-report">Open the public family missing-person report portal</a>.</p>
+          <p class="family-portal-entry">Issued work phone? <a href="/officer-tracking.html">Open Officer Shift Tracker</a>.</p>
           <div class="demo-notice"><strong>SIMULATION / SYNTHETIC DATA ONLY</strong><br>No live government systems or citizen records are connected.</div>
         </section>`;
       app.querySelectorAll("[data-tab]").forEach(tab => tab.addEventListener("click", () => {
@@ -995,6 +1045,7 @@
           return showMessage(message, error.message, true);
         }
         state.authToken = login.sessionToken;
+        sessionStorage.removeItem("nspOfficerTrackingControl");
         state.results = [];
         state.activeCitizen = null;
         state.query = "";
@@ -1175,6 +1226,9 @@
       if (state.page === "visual-forensics" && !["Police officer", "Military intelligence"].includes(state.official.type)) {
         state.page = "home";
       }
+      if (state.page === "face-search" && !["Police officer", "Military intelligence"].includes(state.official.type)) {
+        state.page = "home";
+      }
       if (state.page === "number-plate-reader" && !["Police officer", "Military intelligence"].includes(state.official.type)) {
         state.page = "home";
       }
@@ -1194,8 +1248,11 @@
         state.page = "home";
         toast("Supervisor review mode is required to view access requests.", true);
       }
+      if (state.page !== "face-search") stopFaceCamera();
       const nav = [["home","01","Tools"],["search","02","Citizen search"],["new-citizen","03","New citizen"],["cases","04","My cases"],["activity","05","My activity"],["visual-forensics","06","AI Visual Forensics"]];
-      if (["Police officer", "Military intelligence"].includes(state.official.type)) nav.push(["number-plate-reader","07","Number plate reader"]);
+      if (["Police officer", "Military intelligence"].includes(state.official.type)) {
+        nav.push(["number-plate-reader","07","Number plate reader"],["face-search","08","Face search"]);
+      }
       if (state.official.supervisor) nav.push(["access-requests","06","Access requests"]);
       app.innerHTML = `
         <div class="app-shell">
@@ -1215,6 +1272,7 @@
       const content = document.getElementById("page-content");
       if (state.page === "home") renderHome(content);
       if (state.page === "search") renderSearch(content);
+      if (state.page === "face-search") renderFaceSearch(content);
       if (state.page === "new-citizen") renderNewCitizen(content);
       if (state.page === "early-warning") renderEarlyWarning(content);
       if (state.page === "link-analysis") renderLinkAnalysis(content);
@@ -1240,13 +1298,14 @@
         state.official.type === "Immigration officer" ? "border-watch" : "";
       const tools = [
         ["⌕","Citizen search","ACTIVE","search"],
-        ["◉","Face search","Not active yet"],["▤","Case management",caseAllowed ? "ACTIVE" :
+        ["◉","Face search",caseAllowed ? "SYNTHETIC DATA ONLY" : `Not available to ${roleNamePlural()}`,caseAllowed ? "face-search" : ""],["▤","Case management",caseAllowed ? "ACTIVE" :
           state.official.type === "Correctional service officer" ? `Not available to ${roleNamePlural()}` :
           "Border-watch alerts only",casePage],["⌖","Hotspot map","Not active yet"],
         ["▱","Number plate reader",caseAllowed ? "ACTIVE" : `Not available to ${roleNamePlural()}`,caseAllowed ? "number-plate-reader" : ""],["▽","Tip-line triage","Not active yet"],["⌘","Link analysis",linkAllowed ? "ACTIVE" : `Not available to ${roleNamePlural()}`,linkAllowed ? "link-analysis" : ""],
         ["⌁","Early warning",earlyWarningAllowed ? "ACTIVE" : "Not available to correctional service officers",earlyWarningAllowed ? "early-warning" : ""],
         ["◐","AI Visual Forensics",caseAllowed ? "ACTIVE" : `Not available to ${roleNamePlural()}`,caseAllowed ? "visual-forensics" : ""]
       ];
+      if (caseAllowed) tools.push(["⌖","Officer location tracking","ROLE-RESTRICTED","officer-tracking-control"]);
       if (state.official.supervisor) tools.push(["✓","Access requests","SUPERVISOR REVIEW","access-requests"]);
       content.innerHTML = `
         <div class="page-head"><div><h1>Operations desk</h1><p>CONTROLLED TOOLS // SESSION ${esc(state.official.service)}</p></div><div class="eyebrow">${esc(dateOnly())} / DEMO NODE</div></div>
@@ -1256,21 +1315,180 @@
           : `<div class="tool-card inactive" aria-disabled="true"><span class="tool-icon">${icon}</span><strong>${label}</strong><span class="tool-status">${status}</span></div>`).join("")}</div>
         <div class="footer-note">Access is monitored. Misuse of restricted data is prohibited. Front-end role controls are illustrative only.</div>`;
       content.querySelectorAll("[data-open-tool]").forEach(button => button.addEventListener("click", () => {
+        if (button.dataset.openTool === "officer-tracking-control") {
+          sessionStorage.setItem("nspOfficerTrackingControl", JSON.stringify({
+            token:state.authToken, serviceNumber:state.official.service,
+            officialType:state.official.type, expiresAt:Date.now() + 12 * 60 * 60 * 1000
+          }));
+          window.location.href = "/officer-tracking.html?control=1";
+          return;
+        }
         if (button.dataset.openTool === "early-warning") state.earlyVisitLogged = false;
         if (button.dataset.openTool === "link-analysis" && !linkAnalysisAllowed()) return toast(`Link analysis is not available to ${roleNamePlural()}.`, true);
         if (button.dataset.openTool === "case-management" && !["Police officer", "Military intelligence"].includes(state.official.type)) return toast("Case files are available to police and military intelligence officers only.", true);
         if (button.dataset.openTool === "border-watch" && state.official.type !== "Immigration officer") return toast("Border-watch alerts are available to immigration officers only.", true);
         if (button.dataset.openTool === "visual-forensics" && !caseAllowed) return toast(`AI Visual Forensics is not available to ${roleNamePlural()}.`, true);
         if (button.dataset.openTool === "number-plate-reader" && !caseAllowed) return toast(`Number plate search is not available to ${roleNamePlural()}.`, true);
+        if (button.dataset.openTool === "face-search" && !caseAllowed) return toast("Face search is available to police and military intelligence officers only.", true);
         state.page = button.dataset.openTool;
         renderShell();
         if (button.dataset.openTool === "link-analysis") recordLinkAction("LINK ANALYSIS PAGE VIEW", "Opened link-analysis workspace", { role:state.official.type }).catch(error => toast(error.message, true));
       }));
     }
 
+    function renderFaceSearch(content) {
+      if (!["Police officer", "Military intelligence"].includes(state.official?.type)) return;
+      const search = state.faceSearch;
+      if (search.capability === null && !search.capabilityLoading) {
+        search.capabilityLoading = true;
+        apiRequest("/api/face-search/capability").then(result => {
+          search.capability = !!result.available;
+          search.capabilityError = result.message || "";
+        }).catch(error => {
+          search.capability = false;
+          search.capabilityError = error.message;
+        }).finally(() => {
+          search.capabilityLoading = false;
+          if (state.page === "face-search") renderShell();
+        });
+      }
+      const capabilityNotice = search.capability === false
+        ? `<div class="message error" role="alert">${esc(search.capabilityError || "Face search is unavailable.")}</div>`
+        : `<p class="muted">${search.capability === null ? "Checking local face-search capability…" : "YOLO, DeepFace Facenet512, and FAISS are ready."}</p>`;
+      const inputsDisabled = search.busy || search.capability !== true;
+      const result = search.result;
+      const matches = result?.matches?.length ? result.matches.map(match => `
+        <article class="face-search-match${match.photo && match.matchFound && Number(match.similarity) > 80 ? " has-photo" : ""}">
+          ${match.photo && match.matchFound && Number(match.similarity) > 80 ? `<img class="face-search-candidate-photo" src="${esc(match.photo)}" alt="Candidate photo from the synthetic gallery for manual review">` : ""}
+          <div class="face-search-match-details"><strong>${esc(match.name)}</strong><p class="muted">${esc(match.dataset)} · ${esc(match.id)} · embedding distance ${Number(match.distance).toFixed(4)}</p>
+            <span class="eyebrow">${match.matchFound ? "Match found · review required" : "Closest candidate · below threshold"}</span></div>
+          <span class="face-search-score">${Number(match.similarity).toFixed(1)}%</span>
+        </article>`).join("") : "";
+      const resultPanel = result ? `
+        <div class="panel-body">
+          <h2>Frame ${Number(result.frameNumber)} — ${result.matchFound ? "Match Found" : "No Match Found"}</h2>
+          ${result.detected && result.matches.length ? `<p class="face-search-score">${Number(result.matches[0].similarity).toFixed(1)}% similarity</p>` : ""}
+          ${result.reason ? `<p class="muted">${esc(result.reason)}</p>` : ""}
+          ${result.detected && result.faceBox ? `<p class="muted">YOLO face box · x ${Number(result.faceBox[0])}, y ${Number(result.faceBox[1])}, width ${Number(result.faceBox[2])}, height ${Number(result.faceBox[3])}</p>` : ""}
+          ${matches}
+          ${result.detected ? `<p class="muted">Similarity is derived from face-embedding distance; it is not a probability or identity confirmation. Matches require distance ≤ ${Number(result.matchThreshold).toFixed(2)}; a candidate photo is shown only above 80% similarity. Review the source image before acting.</p>` : ""}
+        </div>` : `<div class="panel-body"><p class="muted">Capture or upload an image, then run a search.</p></div>`;
+      content.innerHTML = `
+        <div class="page-head"><div><button class="btn small secondary" data-face-back>← All tools</button><h1 style="margin-top:12px">Face search</h1><p>SEARCH CAPTURED OR UPLOADED IMAGES AGAINST SYNTHETIC RECORDS.</p></div><span class="eyebrow">LOCAL DEMO ONLY</span></div>
+        <div class="home-banner"><strong>SYNTHETIC DATA ONLY.</strong> Search results are automated leads, not verified identities. Similarity is not a probability. Do not use real personal images or make decisions based only on a match.</div>
+        <div class="face-search-layout">
+          <section class="panel">
+            <div class="panel-head"><h2>Capture or upload</h2></div>
+            <form class="face-search-form panel-body" id="face-search-form">
+              <div class="field"><label for="face-image">Image · PNG, JPEG or WebP · max 5 MB</label><input id="face-image" type="file" accept="image/png,image/jpeg,image/webp" ${inputsDisabled ? "disabled" : ""}><span class="muted">${esc(search.filename || "No image selected.")}</span></div>
+              <div class="form-actions"><button class="btn secondary" type="button" id="face-camera-start" ${inputsDisabled ? "disabled" : ""}>Open camera</button><button class="btn secondary" type="button" id="face-camera-capture" ${inputsDisabled || !search.cameraStream ? "disabled" : ""}>Capture frame</button></div>
+              <video id="face-camera" class="face-camera" autoplay muted playsinline ${search.cameraStream ? "" : "hidden"}></video>
+              ${search.image ? `<div class="face-scan-stage${search.busy ? " is-scanning" : ""}"><img id="face-query-preview" class="face-query-preview" src="${esc(search.image)}" alt="Selected face-search image"><div class="face-scan-overlay" aria-hidden="true"><span class="face-scan-corner"></span><span class="face-scan-corner"></span><span class="face-scan-corner"></span><span class="face-scan-corner"></span></div><span class="face-scan-readout" aria-hidden="true">${search.busy ? "LOCAL ANALYSIS RUNNING" : `FRAME ${search.frameNumber} · READY`}</span></div>` : ""}
+              ${search.busy ? `<div class="face-analysis-activity" role="status" aria-live="polite"><span class="face-analysis-dot" aria-hidden="true"></span><span>DETECTING FACE · COMPARING SYNTHETIC RECORDS</span><span class="face-analysis-track" aria-hidden="true"></span></div>` : ""}
+              ${capabilityNotice}
+              ${search.error ? `<p class="message error" role="alert">${esc(search.error)}</p>` : ""}
+              <button class="btn amber-btn" type="submit" ${search.busy || search.capability !== true || !search.image ? "disabled" : ""}>${search.busy ? "SEARCHING…" : "SEARCH FACE"}</button>
+            </form>
+          </section>
+          <section class="panel"><div class="panel-head"><h2>Search result</h2></div>${resultPanel}</section>
+        </div>
+        <div class="footer-note">The gallery contains saved synthetic citizen records with photos. Camera access generally requires HTTPS or localhost. This demo is not production-grade biometric authorization.</div>`;
+      content.querySelector("[data-face-back]").addEventListener("click", () => { state.page = "home"; renderShell(); });
+      const video = document.getElementById("face-camera");
+      document.getElementById("face-camera-start").addEventListener("click", async () => {
+        search.error = "";
+        try {
+          if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera access is not available in this browser or page context.");
+          stopFaceCamera();
+          search.cameraStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:"user" }, audio:false });
+          video.srcObject = search.cameraStream;
+          video.hidden = false;
+          await video.play();
+          document.getElementById("face-camera-capture").disabled = false;
+        } catch (error) {
+          stopFaceCamera();
+          search.error = `Camera could not be opened: ${error.message}`;
+          renderShell();
+        }
+      });
+      document.getElementById("face-camera-capture").addEventListener("click", () => {
+        if (!video.videoWidth || !video.videoHeight) {
+          search.error = "The camera has not produced a readable frame yet.";
+          renderShell();
+          return;
+        }
+        const canvas = document.createElement("canvas");
+        const scale = Math.min(1, 2000 / Math.max(video.videoWidth, video.videoHeight));
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
+        canvas.getContext("2d").drawImage(video, 0, 0);
+        setFaceSearchImage(canvas.toDataURL("image/jpeg", 0.85), "Camera capture");
+        stopFaceCamera();
+        renderShell();
+      });
+      document.getElementById("face-image").addEventListener("change", async event => {
+        const file = event.target.files[0];
+        if (!file) return;
+        search.image = "";
+        search.filename = "";
+        search.result = null;
+        search.error = "";
+        if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+          event.target.value = "";
+          search.error = "Choose a PNG, JPEG or WebP image no larger than 5 MB.";
+          renderShell();
+          return;
+        }
+        try {
+          setFaceSearchImage(await readImageFile(file), file.name);
+          stopFaceCamera();
+          renderShell();
+        } catch (error) {
+          event.target.value = "";
+          search.error = `The selected image could not be read: ${error.message}`;
+          renderShell();
+        }
+      });
+      document.getElementById("face-search-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        if (!search.image || search.busy) return;
+        search.busy = true;
+        search.error = "";
+        search.result = null;
+        renderShell();
+        try {
+          search.result = await apiRequest("/api/face-search", {
+            method:"POST",
+            body:JSON.stringify({ image:search.image, frameNumber:search.frameNumber })
+          });
+        } catch (error) {
+          search.error = error.message;
+        } finally {
+          search.busy = false;
+          if (state.page === "face-search") renderShell();
+        }
+      });
+    }
+
+    function setFaceSearchImage(image, filename) {
+      state.faceSearch.frameNumber += 1;
+      state.faceSearch.image = image;
+      state.faceSearch.filename = `Frame ${state.faceSearch.frameNumber} · ${filename}`;
+      state.faceSearch.result = null;
+      state.faceSearch.error = "";
+    }
+
+    function stopFaceCamera() {
+      const stream = state.faceSearch?.cameraStream;
+      if (!stream) return;
+      stream.getTracks().forEach(track => track.stop());
+      state.faceSearch.cameraStream = null;
+    }
+
     function renderPlateReader(content) {
       if (!["Police officer", "Military intelligence"].includes(state.official?.type)) return;
       const search = state.plateSearch;
+      const cameraTest = state.cameraTest;
       if (search.capability === null && !search.capabilityLoading) {
         search.capabilityLoading = true;
         apiRequest("/api/plate-search/capability").then(result => {
@@ -1284,24 +1502,76 @@
           if (state.page === "number-plate-reader") renderShell();
         });
       }
+      if (!cameraTest.loaded && !cameraTest.loading) {
+        cameraTest.loading = true;
+        apiRequest("/api/camera/list").then(result => {
+          cameraTest.cameras = result.cameras || [];
+          cameraTest.selectedId = cameraTest.cameras[0]?.id || "";
+          cameraTest.loaded = true;
+        }).catch(error => {
+          cameraTest.loaded = true;
+          cameraTest.status = "error";
+          cameraTest.message = error.message;
+        }).finally(() => {
+          cameraTest.loading = false;
+          if (state.page === "number-plate-reader") renderShell();
+        });
+      }
       const capabilityNotice = search.capability === false
         ? `<div class="message error" role="alert">${esc(search.capabilityError || "Video OCR is unavailable.")}</div>`
-        : `<p class="muted">${search.capability === null ? "Checking local OCR capability…" : "OCR ready · exact normalized plate text is checked."}</p>`;
+        : `<p class="muted">${search.capability === null ? "Checking local OCR capability…" : "OCR ready · exact reads are preferred; similar reads are shown when no exact match is found."}</p>`;
+      const cameraStatus = cameraTest.message
+        ? `<p class="message ${cameraTest.status === "connected" ? "success" : "error"}" role="status">${esc(cameraTest.message)}</p>`
+        : "";
+      const cameraOptions = cameraTest.cameras.map(camera =>
+        `<option value="${esc(camera.id)}" ${camera.id === cameraTest.selectedId ? "selected" : ""}>${esc(camera.name)}</option>`
+      ).join("");
+      const hasExactMatch = search.matches.some(match => match.exact);
+      const yoloDetections = Number(search.yoloDetections) || 0;
+      const ocrReadDetections = Number(search.ocrReadDetections) || 0;
+      const noReadDiagnostic = yoloDetections === 0
+        ? "YOLO did not return any plate boxes in the sampled frames."
+        : ocrReadDetections === 0
+          ? "YOLO returned plate boxes, but OCR found no readable text in those crops."
+          : "YOLO returned plate boxes and OCR read text in some crops, but none matched the requested plate.";
       const matches = search.matches.length ? search.matches.map((match, index) => `
         <article class="plate-match">
-          ${match.frameJpeg ? `<img src="data:image/jpeg;base64,${match.frameJpeg}" alt="Video frame at ${esc(match.timestamp)} showing a possible plate match">` : ""}
-          <div><strong>Found “${esc(search.plate)}” in “${esc(search.location)}”</strong>
+          ${match.frameJpeg ? `<img src="data:image/jpeg;base64,${match.frameJpeg}" alt="Video frame at ${esc(match.timestamp)} where plate ${esc(match.exact ? search.plate : match.detectedPlate || "candidate")} was read">` : ""}
+          <div><strong>${match.exact ? "Exact plate read" : "Similar plate read"}: ${esc(match.exact ? search.plate : match.detectedPlate || "Unknown")}</strong>
+            <p class="muted">Searched for ${esc(search.plate)}${match.exact ? "" : ` · ${Math.round(match.similarity * 100)}% text similarity`}</p>
             <p class="green">Timestamp: ${esc(match.timestamp)}</p>
             <p class="muted">OCR score: ${Number(match.ocrConfidence).toFixed(1)}/100</p>
-            <span class="eyebrow">${index ? `Additional possible match ${index + 1}` : "Possible match 1"}</span>
+            <span class="eyebrow">${match.exact ? "Exact match" : `Similar candidate ${index + 1}`}</span>
           </div>
         </article>`).join("")
         : search.status === "complete"
-          ? `<p class="muted">No exact plate-text match was read. This does not prove that the vehicle is absent; blur, distance, occlusion, lighting, and plate format can cause missed reads.</p>`
+          ? `<p class="muted">No exact or similar plate-text reads were found. This does not prove that the vehicle is absent; blur, distance, occlusion, lighting, and plate format can cause missed reads.</p>
+             <div class="plate-result-message"><strong>Detection diagnostics</strong>
+               <p>YOLO plate-box detections: <strong>${yoloDetections}</strong></p>
+               <p>OCR-readable detected crops: <strong>${ocrReadDetections}</strong></p>
+               <p class="muted">${noReadDiagnostic}</p>
+             </div>`
           : "";
       content.innerHTML = `
         <div class="page-head"><div><button class="btn small secondary" data-plate-back>← All tools</button><h1 style="margin-top:12px">Number plate reader</h1><p>SEARCH AN UPLOADED VIDEO · HUMAN REVIEW REQUIRED.</p></div><span class="eyebrow">LOCAL VIDEO OCR</span></div>
         <div class="home-banner"><strong>USE AUTHORIZED FOOTAGE ONLY.</strong> Search results are OCR leads, not verified identifications. Your location is entered by you and is not inferred or checked against the video. Uploaded video is processed temporarily and deleted when scanning ends.</div>
+        <section class="panel" style="margin-bottom:12px">
+          <div class="panel-head"><h2>Configured camera connection</h2></div>
+          <div class="panel-body plate-reader-form">
+            <div class="field"><label for="configured-camera">Select a configured camera</label>
+              <select id="configured-camera" ${cameraTest.loading || !cameraTest.cameras.length || cameraTest.testing ? "disabled" : ""}>
+                ${cameraTest.cameras.length ? cameraOptions : `<option value="">${cameraTest.loading ? "Loading cameras…" : cameraTest.status === "error" ? "Camera list unavailable" : "No cameras configured"}</option>`}
+              </select>
+            </div>
+            ${!cameraTest.cameras.length && !cameraTest.loading && cameraTest.status !== "error" ? `<p class="muted">An administrator can add cameras in cameras.json and restart the service.</p>` : ""}
+            <div class="form-actions">
+              <button class="btn secondary" type="button" data-test-camera ${cameraTest.loading || !cameraTest.selectedId || cameraTest.testing ? "disabled" : ""}>${cameraTest.testing ? "TESTING…" : "TEST CONNECTION"}</button>
+              <button class="btn secondary" type="button" disabled title="Live scanning is not available">START LIVE SCANNING</button>
+            </div>
+            ${cameraStatus}
+            <p class="muted">This test only checks whether the configured stream opens, then closes it. It does not read frames, scan plates, or save results.</p>
+          </div>
+        </section>
         <div class="plate-reader-layout">
           <section class="panel">
             <div class="panel-head"><h2>Search footage</h2></div>
@@ -1309,6 +1579,7 @@
               <div class="field"><label for="plate-video">Video file · MP4, MOV, AVI, MKV, MPEG, WebM or Hikvision DAV/H.264 · max 200 MB</label><input id="plate-video" name="video" type="file" accept="video/*,.264,.avi,.dav,.h264,.m4v,.mkv,.mov,.mp4,.mpeg,.mpg,.webm" required ${search.busy ? "disabled" : ""}><span class="muted">${esc(search.filename || "Choose a video from this computer.")}</span></div>
               <div class="field"><label for="plate-target">Plate number to find</label><input id="plate-target" name="plate" required minlength="3" maxlength="16" autocomplete="off" placeholder="e.g. ABC 123 XY" value="${esc(search.plate)}" ${search.busy ? "disabled" : ""}></div>
               <div class="field"><label for="plate-location">Footage location</label><input id="plate-location" name="location" required maxlength="160" autocomplete="off" placeholder="e.g. Main entrance, Example town" value="${esc(search.location)}" ${search.busy ? "disabled" : ""}></div>
+              <div class="field"><label><input type="checkbox" name="retryHigherRate" value="true" ${search.retryHigherRate ? "checked" : ""} ${search.busy ? "disabled" : ""}> If no exact plate read is found, retry at up to two frames per second. This takes longer.</label></div>
               ${capabilityNotice}
               <div class="form-actions"><button class="btn amber-btn" type="submit" ${search.busy || search.capability !== true ? "disabled" : ""}>${search.busy ? "SEARCHING…" : "FIND PLATE"}</button></div>
             </form>
@@ -1323,16 +1594,38 @@
                 <div class="plate-scan-meta"><span id="plate-scan-count">${search.processedFrames ? `${search.processedFrames} / ${search.totalFrames} sampled frames` : "Preparing video…"}</span><span id="plate-scan-percent">${search.progress}%</span></div>
               </div>
             </div>
-            ${search.matches.length || search.status === "complete" ? `<section class="panel" style="margin-top:12px"><div class="panel-head"><h2>Results</h2></div><div class="panel-body">${search.matches.length ? `<div class="plate-result-message">Found <strong>“${esc(search.plate)}”</strong> in <strong>“${esc(search.location)}”</strong> · ${search.matches.length} possible timestamp${search.matches.length === 1 ? "" : "s"}.</div>` : `<div class="plate-result-message">No exact OCR match for “${esc(search.plate)}” in “${esc(search.location)}”.</div>`}${matches}<p class="muted">OCR results are leads, not calibrated identity matches. Check the original footage before drawing conclusions.</p></div></section>` : ""}
+            ${search.matches.length || search.status === "complete" ? `<section class="panel" style="margin-top:12px"><div class="panel-head"><h2>Results</h2></div><div class="panel-body">${search.matches.length ? `<div class="plate-result-message">${hasExactMatch ? "Exact plate" : "No exact read; similar plate"} <strong>“${esc(search.plate)}”</strong> ${hasExactMatch ? "found" : "candidates found"} in <strong>“${esc(search.location)}”</strong> · ${search.matches.length} result${search.matches.length === 1 ? "" : "s"}.</div>` : `<div class="plate-result-message">No exact or similar OCR read for “${esc(search.plate)}” in “${esc(search.location)}”.</div>`}${matches}<p class="muted">OCR results are leads, not calibrated identity matches. Check the original footage before drawing conclusions.</p><button class="btn small secondary" data-add-plate-result>Add result to case</button></div></section>` : ""}
           </section>
         </div>
-        <p class="footer-note">Frames are sampled at up to four per second; a vehicle may pass between samples. Tesseract OCR scores are not probabilities, and performance varies with resolution, motion blur, camera angle, lighting, and plate design.</p>`;
+        <p class="footer-note">One frame per second is sampled by default; enable the retry option to check additional frames at up to two per second if no exact read is found. OCR also retries a 2× enlarged, contrast-enhanced plate crop when needed; enhancement cannot restore missing image detail. A vehicle may still pass between samples. PaddleOCR confidence is not a probability, and performance varies with resolution, motion blur, camera angle, lighting, and plate design.</p>`;
       content.querySelector("[data-plate-back]")?.addEventListener("click", () => { state.page = "home"; renderShell(); });
+      content.querySelector("#configured-camera")?.addEventListener("change", event => {
+        cameraTest.selectedId = event.currentTarget.value;
+        cameraTest.status = "";
+        cameraTest.message = "";
+      });
+      content.querySelector("[data-test-camera]")?.addEventListener("click", () => {
+        testConfiguredCamera().catch(error => {
+          cameraTest.status = "error";
+          cameraTest.message = error.message;
+          cameraTest.testing = false;
+          if (state.page === "number-plate-reader") renderShell();
+        });
+      });
+      content.querySelector("[data-add-plate-result]")?.addEventListener("click", () => {
+        const reads = search.matches.map(match => `${match.exact ? search.plate : match.detectedPlate} · ${match.exact ? "exact" : `${Math.round(match.similarity * 100)}% similar`} · ${match.timestamp} · OCR ${Number(match.ocrConfidence).toFixed(1)}/100`).join("; ");
+        const diagnostics = reads ? "" : `\nYOLO plate-box detections: ${yoloDetections}\nOCR-readable detected crops: ${ocrReadDetections}`;
+        const summary = `Target plate: ${search.plate}\nFootage location: ${search.location}\nResult: ${reads || "No exact or similar OCR read was found."}${diagnostics}\nFile: ${search.filename || "Temporary upload"}. OCR results are leads and require human review.`;
+        addToolResultToCase("Number plate reader", summary).catch(error => toast(error.message, true));
+      });
       content.querySelector("#plate-video")?.addEventListener("change", event => {
         const file = event.currentTarget.files?.[0];
         search.filename = file ? `${file.name} · ${(file.size / (1024 * 1024)).toFixed(1)} MB` : "";
         const label = content.querySelector("#plate-video + span");
         if (label) label.textContent = search.filename || "Choose a video from this computer.";
+      });
+      content.querySelector('[name="retryHigherRate"]')?.addEventListener("change", event => {
+        search.retryHigherRate = event.currentTarget.checked;
       });
       content.querySelector("#plate-search-form")?.addEventListener("submit", event => {
         event.preventDefault();
@@ -1346,6 +1639,25 @@
       if (search.jobId && search.busy && !search.polling) pollPlateSearch(search.jobId);
     }
 
+    async function testConfiguredCamera() {
+      const cameraTest = state.cameraTest;
+      if (!cameraTest.selectedId || cameraTest.testing) return;
+      cameraTest.testing = true;
+      cameraTest.status = "";
+      cameraTest.message = "";
+      renderShell();
+      try {
+        const result = await apiRequest("/api/camera/connect", {
+          method:"POST", body:JSON.stringify({ camera_id:cameraTest.selectedId })
+        });
+        cameraTest.status = result.status;
+        cameraTest.message = result.status === "connected" ? "Connected." : result.error || "Could not open stream.";
+      } finally {
+        cameraTest.testing = false;
+        if (state.page === "number-plate-reader") renderShell();
+      }
+    }
+
     async function startPlateSearch(formData) {
       const search = state.plateSearch;
       const file = formData.get("video");
@@ -1353,6 +1665,7 @@
       if (file.size > 200 * 1024 * 1024) throw new Error("Video upload must be no larger than 200 MB.");
       search.plate = String(formData.get("plate") || "").trim();
       search.location = String(formData.get("location") || "").trim();
+      search.retryHigherRate = formData.has("retryHigherRate");
       if (!search.plate || !search.location) throw new Error("Enter both the target plate and footage location.");
       search.filename = `${file.name} · ${(file.size / (1024 * 1024)).toFixed(1)} MB`;
       search.error = "";
@@ -1361,6 +1674,8 @@
       search.progress = 0;
       search.processedFrames = 0;
       search.totalFrames = 0;
+      search.yoloDetections = 0;
+      search.ocrReadDetections = 0;
       search.status = "uploading";
       search.busy = true;
       renderShell();
@@ -1389,6 +1704,8 @@
           search.progress = job.progress;
           search.processedFrames = job.processedFrames;
           search.totalFrames = job.totalFrames;
+          search.yoloDetections = Number(job.yoloDetections) || 0;
+          search.ocrReadDetections = Number(job.ocrReadDetections) || 0;
           search.matches = job.matches || [];
           search.error = job.error || "";
           const status = document.getElementById("plate-scan-status");
@@ -1399,12 +1716,13 @@
           if (status && state.page === "number-plate-reader") {
             status.textContent = job.status === "queued" ? "Queued for scanning…" :
               job.status === "scanning" ? "Scanning video frames…" :
+              job.status === "retrying" ? "No exact read yet; retrying with denser frame sampling…" :
               job.status === "complete" ? "SEARCH COMPLETE" : job.error || "Video search failed.";
             status.className = job.status === "failed" ? "warning" : job.status === "complete" ? "green" : "amber";
             progress.style.width = `${job.progress}%`;
             count.textContent = `${job.processedFrames} / ${job.totalFrames} sampled frames`;
             percent.textContent = `${job.progress}%`;
-            track.classList.toggle("active", job.status === "queued" || job.status === "scanning");
+            track.classList.toggle("active", ["queued", "scanning", "retrying"].includes(job.status));
           }
           if (job.status === "complete" || job.status === "failed") {
             search.busy = false;
@@ -1625,6 +1943,7 @@
             <span class="muted">${link.board.length}/10 people on board · check requires at least 2.</span>
             ${link.board.length >= 2 ? `<button class="btn small secondary" data-request-location-authorization>Request location authorization</button>` : ""}
             <button class="btn small secondary" data-save-link-board ${link.board.length < 1 ? "disabled" : ""}>Save board to case</button>
+            ${link.analysisComplete ? `<button class="btn small secondary" data-add-link-result>Add result to case</button>` : ""}
             <button class="btn small secondary" data-export-link-board ${link.board.length < 1 ? "disabled" : ""}>Export board</button>
             ${state.official.supervisor ? `<button class="btn small secondary" data-location-queue>Supervisor approval queue</button>` : `<button class="btn small secondary" data-my-location-requests>My authorization requests</button>`}
           </div>
@@ -1819,6 +2138,13 @@
       }));
       content.querySelector("[data-close-inspector]")?.addEventListener("click", () => { link.inspectorId = ""; renderShell(); });
       content.querySelector("[data-save-link-board]")?.addEventListener("click", () => saveLinkBoard().catch(error => toast(error.message, true)));
+      content.querySelector("[data-add-link-result]")?.addEventListener("click", () => {
+        const matches = link.links.filter(item => !link.dismissed.has(linkResultKey(item)));
+        const people = link.board.map(person => `${person.name} (NIN ${person.nin})`).join("; ");
+        const evidence = matches.map(item => `${item.firstName} ↔ ${item.secondName}: ${item.type}, ${item.confidence} confidence. ${item.reason}`).join("\n") || "No matching relationship was found in the available records.";
+        const summary = `Analysis type: ${link.analysisType || "Relationship analysis"}\nPeople: ${people}\nResults:\n${evidence}\nReason: ${link.reason || "Not provided"}`;
+        addToolResultToCase("Link analysis", summary).catch(error => toast(error.message, true));
+      });
       content.querySelector("[data-export-link-board]")?.addEventListener("click", () => showFingerprintModal("link-export"));
       content.querySelectorAll("[data-link-sensitive]").forEach(button => button.addEventListener("click", () => {
         const [personId, section] = button.dataset.linkSensitive.split(":");
@@ -2107,11 +2433,11 @@
             <section class="panel search-main">
               <form id="search-form">
                 <div class="search-controls">
-                  <div class="field search-mode-field"><label for="search-mode">Search by</label><select id="search-mode"><option value="name" ${state.searchMode === "name" ? "selected" : ""}>Name</option><option value="nin" ${state.searchMode === "nin" ? "selected" : ""}>NIN number</option><option value="picture" ${state.searchMode === "picture" ? "selected" : ""}>Picture</option></select></div>
-                  <div class="field search-input-field ${state.searchMode === "picture" ? "hidden" : ""}" id="text-search-field"><label for="query">${state.searchMode === "nin" ? "NIN number" : "Name (includes name changes)"}</label><input id="query" value="${esc(state.query)}" placeholder="Enter at least 3 characters"></div>
+                  <div class="field search-mode-field"><label for="search-mode">Search by</label><select id="search-mode"><option value="name" ${state.searchMode === "name" ? "selected" : ""}>Name or NIN</option><option value="nin" ${state.searchMode === "nin" ? "selected" : ""}>NIN number only</option><option value="picture" ${state.searchMode === "picture" ? "selected" : ""}>Picture</option></select></div>
+                  <div class="field search-input-field ${state.searchMode === "picture" ? "hidden" : ""}" id="text-search-field"><label for="query">${state.searchMode === "nin" ? "NIN number" : "Name, former name, or NIN"}</label><input id="query" value="${esc(state.query)}" placeholder="Enter at least 3 characters"></div>
                   <div class="field search-input-field ${state.searchMode === "picture" ? "" : "hidden"}" id="picture-search-field"><label for="search-picture">Picture file</label><input id="search-picture" type="file" accept="image/*"><span id="search-picture-name" class="muted">${state.searchPhoto ? "Picture selected" : "Synthetic/illustrative image only · max 5 MB"}</span></div>
                 </div>
-                  <div class="search-submit-row"><button class="btn amber-btn" type="submit">Search</button><span class="muted" id="picture-search-note">${state.searchMode === "picture" ? "Prototype image lookup matches the same uploaded image file exactly; it does not perform face recognition." : "Search by name (including former names) or NIN."}</span></div>
+                  <div class="search-submit-row"><button class="btn amber-btn" type="submit">Search</button><span class="muted" id="picture-search-note">${state.searchMode === "picture" ? "Prototype image lookup matches the same uploaded image file exactly; it does not perform face recognition." : state.searchMode === "nin" ? "Search by NIN only." : "Search by name in any word order (including former names) or by NIN."}</span></div>
               </form>
               <div id="results" class="search-results">${state.results.length ? renderResultsHtml() : `<div class="no-results">Choose Name, NIN number, or Picture, then select Search.</div>`}</div>
             </section>
@@ -2137,10 +2463,12 @@
         document.getElementById("search-picture").value = "";
         document.getElementById("text-search-field").classList.toggle("hidden", state.searchMode === "picture");
         document.getElementById("picture-search-field").classList.toggle("hidden", state.searchMode !== "picture");
-        document.getElementById("text-search-field").querySelector("label").textContent = state.searchMode === "nin" ? "NIN number" : "Name (includes name changes)";
+        document.getElementById("text-search-field").querySelector("label").textContent = state.searchMode === "nin" ? "NIN number" : "Name, former name, or NIN";
         document.getElementById("picture-search-note").textContent = state.searchMode === "picture"
           ? "Prototype image lookup matches the same uploaded image file exactly; it does not perform face recognition."
-          : "Search by name (including former names) or NIN.";
+          : state.searchMode === "nin"
+            ? "Search by NIN only."
+            : "Search by name in any word order (including former names) or by NIN.";
         document.getElementById("results").innerHTML = `<div class="no-results">Choose a ${state.searchMode === "picture" ? "picture" : state.searchMode === "nin" ? "NIN" : "name"}, then select Search.</div>`;
       });
       document.getElementById("search-picture").addEventListener("change", event => {
@@ -2208,7 +2536,8 @@
           state.nameNinMessage = "Enter the citizen's NIN to choose the correct record.";
           return renderShell();
         }
-        const matches = state.results.filter(person => person.nin.toLocaleLowerCase() === nin);
+        const normalisedNin = nin.replace(/[\s-]/g, "");
+        const matches = state.results.filter(person => person.nin.toLocaleLowerCase() === normalisedNin);
         if (!matches.length) {
           state.nameNinMessage = "That NIN did not match any record in these name results.";
           return renderShell();
@@ -2339,12 +2668,18 @@
     }
 
     function searchCitizens(query, pictureData = "") {
-      const needle = query.toLocaleLowerCase();
+      const needle = query.trim().toLocaleLowerCase();
+      const ninNeedle = needle.replace(/[\s-]/g, "");
       return citizens.filter(person => state.searchMode === "picture"
           ? !!pictureData && person.photo === pictureData
           : state.searchMode === "nin"
-            ? person.nin.toLocaleLowerCase().includes(needle)
-            : [person.name, ...person.oldNames].some(value => value.toLocaleLowerCase().includes(needle)));
+            ? person.nin.toLocaleLowerCase().includes(ninNeedle)
+            : person.nin.toLocaleLowerCase().includes(ninNeedle)
+              || [person.name, ...(person.oldNames || [])].some(value => {
+                const normalizedName = value.toLocaleLowerCase();
+                return normalizedName.includes(needle)
+                  || needle.split(/\s+/).filter(Boolean).every(token => normalizedName.includes(token));
+              }));
     }
     function renderResultsHtml() {
       if (!state.results.length) return `<div class="no-results">No matching synthetic records. Check spelling or try an earlier name.</div>`;
@@ -2388,7 +2723,7 @@
       return `<section class="panel dossier" data-dossier="${esc(person.id)}">
         <div class="dossier-top">
           <div class="dossier-title">${photoMarkup(person)}<div><div class="eyebrow">Dossier // ${esc(person.id)}</div><h2>${esc(person.name)}</h2><div class="muted" style="font-size:10px">SYNTHETIC IDENTITY RECORD · ${esc(person.state)}</div></div></div>
-          <div class="dossier-tools"><button class="btn small" data-add-case>Add to case</button><button class="btn small amber-btn" data-print>Print record</button><button class="btn small secondary" data-report>Report error</button></div>
+          <div class="dossier-tools"><button class="btn small" data-add-case>${["Police officer", "Military intelligence"].includes(state.official?.type) ? "Add result to case" : "Add to case"}</button><button class="btn small amber-btn" data-print>Print record</button><button class="btn small secondary" data-report>Report error</button></div>
         </div>
         <div class="section-grid">
           <section class="dossier-section"><h3>Identity details</h3><div class="section-content"><div class="kv"><span class="key">Full name</span><span>${esc(person.name)}</span><span class="key">Synthetic NIN</span><span>${esc(person.nin)}</span><span class="key">Age</span><span>${esc(person.age ?? ageFromDob(person.dob))}</span><span class="key">Date of birth</span><span>${esc(person.dob)}</span><span class="key">State</span><span>${esc(person.state)}</span><span class="key">Sex</span><span>${esc(person.sex || "Not specified")}</span><span class="key">Phone</span><span>${esc(person.phone || "Not provided")}</span></div></div></section>
@@ -2410,6 +2745,10 @@
       if (!button) return;
       const person = state.activeCitizen;
       if (button.hasAttribute("data-add-case")) {
+        if (["Police officer", "Military intelligence"].includes(state.official?.type)) {
+          const summary = `Citizen search result\nName: ${person.name}\nSynthetic NIN: ${person.nin}\nAge: ${person.age ?? ageFromDob(person.dob)}\nState: ${person.state}\nRecord ID: ${person.id}`;
+          return addToolResultToCase("Citizen search", summary).catch(error => toast(error.message, true));
+        }
         if (!state.caseRef) return requestCaseContext(() => handleDossierClick(event));
         if (!state.savedCases.some(item => item.caseRef === state.caseRef && item.citizenId === person.id)) {
           state.savedCases.push({ caseRef:state.caseRef, citizenId:person.id, name:person.name, added:nowText(), author:state.official.service });
@@ -2502,7 +2841,7 @@
             <div class="alert-sources">${alert.sources.map(source => `<span class="source-chip">${esc(source.platform)} · ${Number(source.count)} item(s)</span>`).join("")}</div>
             <details class="alert-details" data-alert-details="${esc(alert.id)}"><summary>How this alert was made</summary><div class="alert-details-body"><p><strong>Confidence: ${esc(alert.confidence)}.</strong> ${alert.confidenceReasons.map(esc).join(" · ")}</p><p>Detected event: ${esc(alert.category)}. Place matched against the Nigerian state/LGA gazetteer: ${esc(location)}. Language estimate: ${esc(alert.language)}.</p><p>Possible coordination/recycling checks compare public content text only; image reuse checks require a licensed connector that provides permitted image evidence.</p>${alert.sources.map(source => `<div class="alert-source-row"><strong>${esc(source.platform)}</strong> · ${Number(source.count)} matching item(s) · ${esc(source.category)}${(source.articles || source.links.map(link => ({headline:"Open public source",link}))).map(article => `<br><a href="${esc(article.link)}" target="_blank" rel="noopener noreferrer">${esc(article.headline || "Open public source")}</a>`).join("")}</div>`).join("")}</div></details>
           </div>
-          <div class="alert-actions"><button class="btn small" data-alert-action="acknowledge" data-alert-id="${esc(alert.id)}">${actionState === "acknowledge" ? "Acknowledged" : "Acknowledge"}</button><button class="btn small secondary" data-alert-action="flag" data-alert-id="${esc(alert.id)}">Flag for review</button><button class="btn small red-btn" data-alert-action="mark_false_alarm" data-alert-id="${esc(alert.id)}">${actionState === "mark_false_alarm" ? "False alarm marked" : "Mark false alarm"}</button><button class="btn small amber-btn" data-alert-action="escalate" data-alert-id="${esc(alert.id)}">${actionState === "escalate" ? "Escalated" : "Escalate"}</button><button class="btn small secondary" data-alert-export="${esc(alert.id)}">Export alert</button></div>
+          <div class="alert-actions"><button class="btn small" data-alert-action="acknowledge" data-alert-id="${esc(alert.id)}">${actionState === "acknowledge" ? "Acknowledged" : "Acknowledge"}</button><button class="btn small secondary" data-alert-action="flag" data-alert-id="${esc(alert.id)}">Flag for review</button><button class="btn small red-btn" data-alert-action="mark_false_alarm" data-alert-id="${esc(alert.id)}">${actionState === "mark_false_alarm" ? "False alarm marked" : "Mark false alarm"}</button><button class="btn small amber-btn" data-alert-action="escalate" data-alert-id="${esc(alert.id)}">${actionState === "escalate" ? "Escalated" : "Escalate"}</button><button class="btn small secondary" data-alert-export="${esc(alert.id)}">Export alert</button>${["Police officer", "Military intelligence"].includes(state.official?.type) ? `<button class="btn small secondary" data-add-alert-result="${esc(alert.id)}">Add result to case</button>` : ""}</div>
         </article>`;
       }).join("") + (alerts.length > visible.length ? `<div class="alert-load-more"><button class="btn secondary" data-load-more-alerts>Load more alerts · ${alerts.length - visible.length} remaining</button></div>` : "");
     }
@@ -2604,6 +2943,13 @@
           })();
           return null;
         });
+      }));
+      content.querySelectorAll("[data-add-alert-result]").forEach(button => button.addEventListener("click", () => {
+        const alert = state.earlyAlerts.find(item => item.id === button.dataset.addAlertResult);
+        if (!alert) return;
+        const sources = (alert.sources || []).map(source => `${source.platform} (${source.count})`).join(", ") || "None listed";
+        const summary = `${alert.category}: ${alert.title}\n${alert.snippet}\nConfidence: ${alert.confidence}. Sources: ${sources}. ${alert.simulated ? "SIMULATED DATA" : "Live public-source data"}.`;
+        addToolResultToCase("Early warning", summary).catch(error => toast(error.message, true));
       }));
       content.querySelectorAll("[data-alert-export]").forEach(button => button.addEventListener("click", () => {
         const alert = state.earlyAlerts.find(item => item.id === button.dataset.alertExport);
@@ -2715,6 +3061,14 @@
     }
 
     async function renderCases(content) {
+      let managedCases = [];
+      let managedCaseError = "";
+      if (["Police officer", "Military intelligence"].includes(state.official.type)) {
+        try {
+          const result = await apiRequest("/api/cases");
+          managedCases = result.cases.sort((first, second) => second.createdAt - first.createdAt);
+        } catch (error) { managedCaseError = error.message; }
+      }
       try {
         const result = await apiRequest("/api/link-analysis/boards");
         state.link.savedBoards = result.boards;
@@ -2723,11 +3077,47 @@
       }
       const ownCases = state.savedCases.filter(item => item.author === state.official.service);
       const groups = [...new Set(ownCases.map(item => item.caseRef))];
-      content.innerHTML = `<div class="page-head"><div><h1>My cases</h1><p>RECORDS LINKED BY THIS OFFICIAL IN THIS SESSION.</p></div></div>
-        <section class="panel"><div class="panel-heading"><h2>Case files</h2></div><div class="cases-list">${groups.length ? groups.map(ref => `<div class="case-row"><h3>${esc(ref)}</h3>${ownCases.filter(item => item.caseRef === ref).map(item => `<p>▸ ${esc(item.name)} · ${esc(item.citizenId)} · added ${esc(item.added)} by ${esc(item.author)}</p>`).join("")}</div>`).join("") : `<div class="case-row muted">No records saved yet. Search for a citizen and choose “Add to case”.</div>`}</div></section>
+      content.innerHTML = `<div class="page-head"><div><h1>My cases</h1><p>SAVED CASE FILES AND RECORDS LINKED BY THIS OFFICIAL.</p></div></div>
+        <section class="panel"><div class="panel-heading"><h2>Saved case files</h2><div class="eyebrow" style="margin-top:5px">NEWEST FIRST</div></div><div class="cases-list">${managedCaseError ? `<p class="warning">${esc(managedCaseError)}</p>` : managedCases.length ? managedCases.map(item => `<div class="case-row"><h3>${esc(item.person.fullName || "Name not provided")} <span class="status-pill">${esc(item.status)}</span></h3><p>${esc(item.reference)} · ${esc(item.caseType)} · ${esc(item.priority)} priority</p><p>${esc([item.location.placeName, item.location.lga, item.location.state].filter(Boolean).join(" · ") || "Location not provided")} · Created ${esc(new Date(item.createdAt).toLocaleString("en-GB"))}</p><div class="case-row-actions"><button class="btn small secondary" data-open-managed-case="${esc(item.reference)}">View case details</button><button class="btn small secondary" data-print-managed-case="${esc(item.reference)}">Print / PDF</button></div></div>`).join("") : `<div class="case-row muted">${["Police officer", "Military intelligence"].includes(state.official.type) ? "No saved case files yet." : "Case files are available to police and military intelligence officers."}</div>`}</div></section>
+        <section class="panel"><div class="panel-heading"><h2>Linked citizen records</h2></div><div class="cases-list">${groups.length ? groups.map(ref => `<div class="case-row"><h3>${esc(ref)}</h3>${ownCases.filter(item => item.caseRef === ref).map(item => `<p>▸ ${esc(item.name)} · ${esc(item.citizenId)} · added ${esc(item.added)} by ${esc(item.author)}</p>`).join("")}</div>`).join("") : `<div class="case-row muted">No citizen records linked yet.</div>`}</div></section>
         <section class="panel" style="margin-top:12px"><div class="panel-heading"><h2>Saved link-analysis boards</h2></div><div class="cases-list">${state.link.savedBoardsError ? `<p class="warning">${esc(state.link.savedBoardsError)}</p>` : state.link.savedBoards.length ? state.link.savedBoards.map(board => `<div class="case-row"><h3>${esc(board.caseRef)} · ${esc(board.type)} · ${esc(board.id)}</h3><p>Records used: ${(board.people || []).map(esc).join(" · ")}</p><p>Reason: ${esc(board.reason)}</p><details><summary>Saved evidence (${(board.links || []).length} links)</summary>${(board.links || []).map(item => `<p>${esc(item.firstName)} ↔ ${esc(item.secondName)} · ${esc(item.type)} · ${esc(item.confidence)} · ${esc(item.reason)}</p>`).join("") || `<p>No links at save time.</p>`}</details></div>`).join("") : `<div class="case-row muted">No saved link-analysis boards for this official yet.</div>`}</div></section>
         <div class="footer-note">Citizen case links and link-analysis board details are stored by the local prototype backend. The server's demo identity headers are not production authorization.</div>`;
+      content.querySelectorAll("[data-open-managed-case]").forEach(button => button.addEventListener("click", () => {
+        state.caseSelected = button.dataset.openManagedCase;
+        state.page = "case-management";
+        renderShell();
+      }));
+      content.querySelectorAll("[data-print-managed-case]").forEach(button => button.addEventListener("click", () => {
+        printCaseReport(button.dataset.printManagedCase);
+      }));
     }
+
+    async function addToolResultToCase(tool, summary) {
+      const result = await apiRequest("/api/cases");
+      const cases = result.cases.sort((first, second) => second.createdAt - first.createdAt);
+      const note = `${tool} result\n${String(summary || "").trim()}`.slice(0, 3000);
+      modalRoot.innerHTML = `<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="panel-heading"><h2 id="modal-title">Add result to case</h2></div><form id="case-result-form" class="panel-body"><p class="muted">Choose a case. Newest cases appear first.</p>${cases.length ? `<div class="field"><label for="result-case-reference">Case</label><select id="result-case-reference" required>${cases.map(item => `<option value="${esc(item.reference)}">${esc(item.reference)} · ${esc(item.person.fullName || "Name not provided")} · ${esc(item.caseType)} · ${esc(new Date(item.createdAt).toLocaleDateString("en-GB"))}</option>`).join("")}</select></div><div class="field"><label for="result-case-summary">Result to append</label><textarea id="result-case-summary" rows="7" readonly>${esc(note)}</textarea></div>` : `<p class="muted">No saved cases are available. Create a case in Case management first.</p>`}<p id="case-result-message" class="message error" role="status"></p><div class="modal-actions"><button type="button" class="btn secondary" data-close-modal>Cancel</button><button class="btn" type="submit" ${cases.length ? "" : "disabled"}>Add result</button></div></form></section></div>`;
+      modalRoot.querySelector("[data-close-modal]").addEventListener("click", closeModal);
+      modalRoot.querySelector("#case-result-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        const reference = modalRoot.querySelector("#result-case-reference")?.value;
+        if (!reference) return;
+        const button = event.currentTarget.querySelector("button[type=submit]");
+        button.disabled = true;
+        try {
+          await apiRequest(`/api/cases/${encodeURIComponent(reference)}/notes`, {
+            method:"POST", body:JSON.stringify({ note, restricted:true })
+          });
+          closeModal();
+          toast(`Result added to case ${reference}.`);
+        } catch (error) {
+          modalRoot.querySelector("#case-result-message").textContent = error.message;
+          button.disabled = false;
+        }
+      });
+      modalRoot.querySelector("#result-case-reference")?.focus();
+    }
+    window.addToolResultToCase = addToolResultToCase;
     function casePageHeader(title, subtitle) {
       return `<div class="page-head"><div><button class="btn small secondary" data-case-back>← All tools</button><h1 style="margin-top:12px">${esc(title)}</h1><p>${esc(subtitle)}</p></div><button class="btn secondary" data-case-bell aria-label="Case notifications">♧ <span id="case-notification-count">…</span></button></div><div id="case-notification-panel" class="case-notification-panel hidden"></div>`;
     }
@@ -2777,7 +3167,7 @@
         <section class="panel"><div class="panel-heading"><h2>Case list</h2><div class="eyebrow" style="margin-top:5px">SORTED BY PRIORITY, THEN OLDEST REPORT</div></div>
           <form id="case-filter-form" class="case-filter-grid">
             <div class="field"><label for="case-search">Search</label><input id="case-search" placeholder="Name or case reference"></div>
-            <div class="field"><label for="case-filter-type">Case type</label><select id="case-filter-type"><option value="">All types</option>${["Missing person","Suspected kidnapping","Abduction of a minor"].map(type => `<option>${type}</option>`).join("")}</select></div>
+            <div class="field"><label for="case-filter-type">Case type</label><input id="case-filter-type" placeholder="Any case type"></div>
             <div class="field"><label for="case-filter-status">Status</label><select id="case-filter-status"><option value="">All statuses</option>${["New","Under review","Active","Located safe","Located deceased","Found by family","Closed (insufficient information)","Withdrawn (false report)"].map(status => `<option>${esc(status)}</option>`).join("")}</select></div>
             <div class="field"><label for="case-filter-state">State</label><input id="case-filter-state" placeholder="State"></div>
             <div class="field"><label for="case-filter-priority">Priority</label><select id="case-filter-priority"><option value="">Any priority</option><option>Critical</option><option>High</option><option>Normal</option></select></div>
@@ -2893,6 +3283,7 @@
         <section class="panel"><div class="panel-heading"><h2>Missing-person case form</h2></div>${window.CaseManagementForms.render("officer-case", false)}</section>`;
       bindCaseHeader(content);
       window.CaseManagementForms.bindPhotoChecks("officer-case");
+      window.CaseManagementForms.bindCaseType("officer-case");
       window.CaseManagementForms.initMap("officer-case");
       content.querySelector("#officer-case-case-report-form").addEventListener("submit", async event => {
         event.preventDefault();
@@ -2926,18 +3317,18 @@
           <div class="home-banner"><strong>${esc(item.status)}</strong> · ${esc(item.priority)} priority · ${item.verified ? "Verified" : "Unverified"}${item.timeCritical ? ` · <span class="warning" data-case-clock="${item.createdAt}">TIME-CRITICAL · ${esc(timeSince(item.createdAt))}</span>` : ""}</div>
           <div class="case-detail-grid">
             <section class="panel"><div class="panel-heading"><h2>Person details</h2></div><div class="panel-body">
-              <h3 class="display">${esc(item.person.fullName)}</h3><p>Other names: ${esc((item.person.otherNames || []).join(", ") || "Not provided")}</p>
-              <p>${item.person.age !== null ? `Age ${esc(item.person.age)}` : `Born ${esc(item.person.dateOfBirth)}`} · ${esc(item.person.sex)} · ${esc(item.person.height || "Height not recorded")}</p>
+              <h3 class="display">${esc(item.person.fullName || "Name not provided")}</h3><p>Other names: ${esc((item.person.otherNames || []).join(", ") || "Not provided")}</p>
+              <p>${item.person.age !== null ? `Age ${esc(item.person.age)}` : item.person.dateOfBirth ? `Born ${esc(item.person.dateOfBirth)}` : "Age / date of birth not provided"} · ${esc(item.person.sex || "Not known")} · ${esc(item.person.height || "Height not recorded")}</p>
               <p>Distinguishing marks: ${esc(item.person.distinguishingMarks || "Not provided")}</p><p>Last seen clothing: ${esc(item.person.clothingLastSeen || "Not provided")}</p>
               <p>Languages: ${esc((item.person.languages || []).join(", ") || "Not recorded")} · NIN: ${esc(item.person.nin || "Not provided")}</p>
               <p class="case-sensitive">SENSITIVE MEDICAL INFORMATION</p><p>${esc(item.person.medicalNeeds || "None reported")}</p>
               <div class="case-photo-grid">${item.photos.map((photo, index) => `<img src="${esc(photo)}" alt="Case photo ${index + 1}">`).join("")}</div>
               <p class="muted">Face-photo checks are quality-only; no face identity matching is performed.</p>
-              <p>Reported by ${esc(item.reporter.name)} · ${esc(item.reporter.relationship)} · ${esc(item.reporter.phone)} · ${esc(item.reporter.email)}</p>
+              <p>Reported by ${esc(item.reporter.name || "Not provided")} · ${esc(item.reporter.relationship || "Relationship not provided")} · ${esc(item.reporter.phone || "Phone not provided")} · ${esc(item.reporter.email || "Email not provided")}</p>
             </div></section>
             <section class="panel"><div class="panel-heading"><h2>Last known and sightings</h2></div><div class="panel-body">
               <div id="case-detail-map" class="case-map"></div><div id="case-detail-map-message" class="case-map-message muted"></div>
-              <p>${esc(location.placeName)} · ${esc(location.lga)} · ${esc(location.state)} · ${esc(location.accuracy)} accuracy · ${esc(location.time || "time not provided")}</p>
+              <p>${esc([location.placeName, location.lga, location.state].filter(Boolean).join(" · ") || "Location not provided")} · ${esc(location.accuracy || "unsure")} accuracy · ${esc(location.time || "time not provided")}</p>
               <h3>Sightings</h3>${events.filter(event => event.event === "sighting_added").map(event => `<p>${esc(event.details.placeName)} · ${esc(event.details.lga)} ${esc(event.details.state)} · ${esc(event.details.time)} · ${esc(event.details.source)} · ${esc(event.details.confidence)} confidence</p>`).join("") || `<p class="muted">No additional sightings.</p>`}
               <button class="btn small" data-case-add-sighting>Add sighting</button>
             </div></section>
@@ -3376,6 +3767,8 @@
       window.print();
     }
     function signOut(reason) {
+      stopFaceCamera();
+      sessionStorage.removeItem("nspOfficerTrackingControl");
       if (state.official) logAction("SIGN-OUT", reason, state.caseRef || "—");
       clearTimeout(state.inactivityTimer);
       state.official = null;
@@ -3386,10 +3779,20 @@
       state.caseRef = "";
       state.reason = "";
       state.results = [];
+      state.faceSearch = {
+        capability:null, capabilityLoading:false, capabilityError:"",
+        frameNumber:0, image:"", filename:"", result:null, error:"",
+        busy:false, cameraStream:null
+      };
       state.plateSearch = {
         capability:null, capabilityLoading:false, capabilityError:"",
         jobId:"", status:"", progress:0, processedFrames:0, totalFrames:0,
-        plate:"", location:"", matches:[], error:"", busy:false, polling:false, filename:""
+        yoloDetections:0, ocrReadDetections:0,
+        plate:"", location:"", matches:[], error:"", busy:false, polling:false, filename:"",
+        retryHigherRate:false
+      };
+      state.cameraTest = {
+        cameras:[], loaded:false, loading:false, selectedId:"", testing:false, status:"", message:""
       };
       state.link = {
         candidate:null, query:"", caseRef:"", reason:"", board:[], analysisType:"", analysisComplete:false, links:[],
@@ -3408,7 +3811,10 @@
     ["pointerdown","keydown","touchstart","mousemove"].forEach(eventName => document.addEventListener(eventName, () => {
       if (state.official) resetInactivity();
     }, { passive:true }));
-    setInterval(() => { document.getElementById("clock").textContent = new Date().toLocaleString("en-GB", { dateStyle:"medium", timeStyle:"short" }); }, 1000);
+    setInterval(() => {
+      const clock = document.getElementById("clock");
+      if (clock) clock.textContent = new Date().toLocaleString("en-GB", { dateStyle:"medium", timeStyle:"short" });
+    }, 1000);
     renderAuth();
   </script>
 </body>

@@ -18,6 +18,7 @@ import secrets
 import sqlite3
 import smtplib
 import ssl
+import sys
 import threading
 import time
 import uuid
@@ -78,6 +79,10 @@ def load_local_environment() -> None:
             "NSP_SMTP_USERNAME", "NSP_SMTP_PASSWORD", "NSP_SMTP_FROM",
             "NSP_SMTP_USE_SSL", "NSP_SMTP_USE_STARTTLS",
             "NSP_X_BEARER_TOKEN", "NSP_META_PAGE_ACCESS_TOKEN",
+            "ROUGE_FACE_YOLO_MODEL",
+            "NSP_TRACKING_JWT_SECRET", "NSP_TRACKING_ADMIN_SERVICE_NUMBERS",
+            "NSP_TRACKING_SUPERVISOR_SERVICE_NUMBERS",
+            "NSP_TRACKING_CONTROL_ROOM_SMS_NUMBER", "NSP_TRACKING_TRUST_PROXY_TLS",
         }
         if not separator or key not in allowed_keys:
             raise ValueError(f"Invalid .env entry on line {line_number}; unsupported configuration key.")
@@ -745,7 +750,7 @@ def _validate_case_photo(photo: Any) -> str:
 
 def _normalise_case_payload(payload: dict[str, Any], family: bool) -> dict[str, Any]:
     case_type = clean_text(str(payload.get("caseType", "")), 60)
-    if case_type not in CASE_TYPES:
+    if not case_type or family and case_type not in CASE_TYPES:
         raise ValueError("Choose a supported missing-person case type.")
     person = payload.get("person")
     location = payload.get("location")
@@ -755,12 +760,12 @@ def _normalise_case_payload(payload: dict[str, Any], family: bool) -> dict[str, 
     photos = payload.get("photos")
     if not all(isinstance(value, dict) for value in (person, location, circumstances, reporter, consent)):
         raise ValueError("Person, location, circumstances, reporter, and consent details are required.")
-    if not isinstance(photos, list) or not 1 <= len(photos) <= 5:
-        raise ValueError("Upload between one and five recent photos.")
+    if not isinstance(photos, list) or len(photos) > 5 or family and not photos:
+        raise ValueError("Upload between one and five recent photos." if family else "Upload no more than five photos.")
     valid_photos = [_validate_case_photo(photo) for photo in photos]
     full_name = clean_text(str(person.get("fullName", "")), 120)
     other_names = person.get("otherNames", [])
-    if not full_name or not isinstance(other_names, list) or len(other_names) > 20:
+    if (family and not full_name) or not isinstance(other_names, list) or len(other_names) > 20:
         raise ValueError("Provide the person's full name and a valid other-names list.")
     try:
         age_value = person.get("age")
@@ -770,7 +775,7 @@ def _normalise_case_payload(payload: dict[str, Any], family: bool) -> dict[str, 
     dob = clean_text(str(person.get("dateOfBirth", "")), 10)
     if age is not None and not 0 <= age <= 120:
         raise ValueError("Age must be between 0 and 120.")
-    if age is None and not dob:
+    if family and age is None and not dob:
         raise ValueError("Provide an age or date of birth.")
     if dob:
         try:
@@ -779,16 +784,16 @@ def _normalise_case_payload(payload: dict[str, Any], family: bool) -> dict[str, 
             raise ValueError("Date of birth must use YYYY-MM-DD format.") from None
     if age is not None and dob:
         raise ValueError("Provide age or date of birth, not both.")
-    sex = clean_text(str(person.get("sex", "")), 40)
+    sex = clean_text(str(person.get("sex", "Not known") or "Not known"), 40)
     if sex not in {"Female", "Male", "Other", "Not known"}:
         raise ValueError("Choose a supported sex option.")
-    accuracy = clean_text(str(location.get("accuracy", "")), 20)
+    accuracy = clean_text(str(location.get("accuracy", "unsure") or "unsure"), 20)
     if accuracy not in {"exact", "area", "unsure"}:
         raise ValueError("Choose exact, area, or unsure location accuracy.")
     place_name = clean_text(str(location.get("placeName", "")), 180)
     state = clean_text(str(location.get("state", "")), 80)
     lga = clean_text(str(location.get("lga", "")), 80)
-    if not place_name or not state:
+    if family and (not place_name or not state):
         raise ValueError("Provide the last-known place and state.")
     latitude, longitude = location.get("latitude"), location.get("longitude")
     if (latitude is None) != (longitude is None):
@@ -804,23 +809,23 @@ def _normalise_case_payload(payload: dict[str, Any], family: bool) -> dict[str, 
     if accuracy == "unsure":
         latitude = longitude = None
     happened = clean_text(str(circumstances.get("whatHappened", "")), 3000)
-    if not happened:
+    if family and not happened:
         raise ValueError("Describe what happened.")
     if family and circumstances.get("ransomDemand"):
         raise ValueError("Only an authorised officer may record ransom information.")
     case_notes = clean_text(str(payload.get("caseNotes", "")), 8000)
     email = clean_text(str(reporter.get("email", "")), 254).casefold()
     phone = clean_text(str(reporter.get("phone", "")), 40)
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+    if family and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise ValueError("Provide a valid email address for verification and updates.")
-    if not phone:
+    if family and not phone:
         raise ValueError("Provide a reporter phone number.")
     languages = person.get("languages", [])
     if not isinstance(languages, list):
         raise ValueError("Languages spoken must be a list.")
-    if consent.get("accuracyConfirmed") is not True or consent.get("authorisedToReport") is not True:
+    if family and (consent.get("accuracyConfirmed") is not True or consent.get("authorisedToReport") is not True):
         raise ValueError("Confirm the report is accurate and you are authorised to report it.")
-    if (age is not None and age >= 18) and consent.get("adultOnBehalf") is not True:
+    if family and (age is not None and age >= 18) and consent.get("adultOnBehalf") is not True:
         raise ValueError("For an adult, confirm you are reporting on their behalf and understand the privacy notice.")
     return {
         "caseType": case_type,
@@ -858,7 +863,8 @@ def _normalise_case_payload(payload: dict[str, Any], family: bool) -> dict[str, 
         # Free-text officer record of the case. Family submissions may not set it.
         "caseNotes": "" if family else case_notes,
         "consent": {
-            "accuracyConfirmed": True, "authorisedToReport": True,
+            "accuracyConfirmed": consent.get("accuracyConfirmed") is True,
+            "authorisedToReport": consent.get("authorisedToReport") is True,
             "adultOnBehalf": bool(consent.get("adultOnBehalf")),
         },
     }
@@ -1072,6 +1078,8 @@ def initialise_database() -> None:
         connection.commit()
     finally:
         connection.close()
+    import officer_tracking
+    officer_tracking.initialise_tracking_database()
 
 
 def simulated_items() -> list[dict[str, Any]]:
@@ -1404,6 +1412,8 @@ class Handler(SimpleHTTPRequestHandler):
         request_path = urllib.parse.urlsplit(self.path).path
         limit = (
             32 * 1024 * 1024 if request_path == "/api/workspace"
+            else 1 * 1024 * 1024 if request_path == "/api/admin/bulk-add-officers"
+            else 8 * 1024 * 1024 if request_path == "/api/face-search"
             else 8 * 1024 * 1024 if request_path == "/api/access-requests"
             else 16 * 1024 * 1024 if request_path in {"/api/cases", "/api/family/cases"}
             else 16_384
@@ -1604,7 +1614,24 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
-        if path.startswith("/api/plate-search/"):
+        if path.startswith((
+            "/api/tracking/", "/api/shift/", "/api/officers/", "/api/officer/",
+            "/api/sos/", "/api/admin/officers", "/api/admin/geofences",
+        )):
+            import officer_tracking
+            try:
+                if officer_tracking.handle_get(self, path):
+                    return
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                self._json(500, {"error": f"Officer tracking request failed: {exc}"})
+                return
+        if path.startswith("/api/face-search/"):
+            import face_search
+            if face_search.handle_get(self, path):
+                return
+        if path.startswith("/api/plate-search/") or path == "/api/camera/list":
             import plate_reader
             if plate_reader.handle_get(self, path):
                 return
@@ -2002,7 +2029,10 @@ class Handler(SimpleHTTPRequestHandler):
         if path not in {
             "/", "/index.html", "/family_report.html", "/case_forms.js",
             "/family_report.js", "/vf.js", "/assets/platform-background.svg",
-            "/assets/platform-background.png",
+            "/assets/platform-background.png", "/officer-tracking.html",
+            "/officer_tracking.js", "/officer_tracking.css", "/manifest.json",
+            "/service-worker.js", "/assets/officer-tracking-icon.svg",
+            "/assets/officer-tracking-192.png", "/assets/officer-tracking-512.png",
         }:
             self._json(404, {"error": "Resource not found."})
             return
@@ -2011,7 +2041,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
-        if path == "/api/plate-search":
+        if path in {"/api/plate-search", "/api/camera/connect"}:
             import plate_reader
             if plate_reader.handle_post(self, path):
                 return
@@ -2037,6 +2067,27 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as exc:
             self._json(400, {"error": f"Invalid request body: {exc}"})
             return
+        if path in {
+            "/api/auth/login", "/api/auth/change-pin",
+            "/api/admin/add-officer", "/api/admin/bulk-add-officers",
+            "/api/admin/suspend-officer", "/api/admin/deactivate-officer",
+            "/api/admin/transfer-officer", "/api/admin/reset-pin",
+            "/api/admin/geofences", "/api/shift/book-on", "/api/shift/book-off",
+            "/api/location", "/api/sos",
+        } or (path.startswith("/api/sos/") and path.endswith("/dismiss")):
+            import officer_tracking
+            try:
+                if officer_tracking.handle_post(self, path, payload):
+                    return
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                self._json(500, {"error": f"Officer tracking request failed: {exc}"})
+                return
+        if path == "/api/face-search":
+            import face_search
+            if face_search.handle_post(self, path, payload):
+                return
         who = self._who()
         if path == "/api/family/reports":
             reference = clean_text(str(payload.get("reference", "")), 80)
@@ -3219,6 +3270,8 @@ def main() -> None:
     initialise_database()
     import vf_image
     vf_image.initialise_forensics_tables()
+    import officer_tracking
+    threading.Thread(target=officer_tracking.retention_loop, daemon=True).start()
     worker = threading.Thread(target=pipeline_loop, daemon=True)
     worker.start()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
@@ -3228,4 +3281,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.modules["early_warning_service"] = sys.modules[__name__]
     main()

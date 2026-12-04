@@ -1,14 +1,17 @@
-"""Temporary video upload and license-plate OCR search."""
+
 
 from __future__ import annotations
 
 import base64
+import difflib
 import email.policy
 import email.parser
+import importlib.util
+import json
 import math
+import multiprocessing
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -17,6 +20,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+import urllib.parse
 
 from early_warning_service import audit_event
 
@@ -25,158 +29,399 @@ try:
 except ImportError:  # pragma: no cover - capability is reported to the user
     cv2 = None
 
-try:
-    import pytesseract
-except ImportError:  # pragma: no cover - capability is reported to the user
-    pytesseract = None
-
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MAX_VIDEO_SECONDS = 2 * 60 * 60
 MAX_ANALYZED_FRAMES = 20_000
 MAX_FRAME_PIXELS = 16_000_000
 MAX_RESULTS = 5
 JOB_TTL_SECONDS = 60 * 60
+YOLO_IMAGE_SIZE = 960
+YOLO_CONFIDENCE = 0.15
 ALLOWED_EXTENSIONS = {
     ".264", ".avi", ".dav", ".h264", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm",
 }
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.RLock()
 _WORKERS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plate-search")
-_PLATE_CASCADE: Any = None
-_PLATE_CASCADE_CHECKED = False
+MODEL_PATH = Path(__file__).resolve().parent / "plate_segment_nigeria.pt"
+PUBLIC_MODEL_PATH = Path(__file__).resolve().parent / "data" / "vf_models" / "yolov8n-license-plate-koushim.pt"
+CAMERA_CONFIG_PATH = Path(__file__).resolve().parent / "cameras.json"
+_YOLO_MODEL: Any = None
+_PUBLIC_YOLO_MODEL: Any = None
+_OCR_ENGINE: Any = None
+_MODELS_LOCK = threading.Lock()
+_OCR_LETTER_CONFUSIONS = str.maketrans({
+    "0": "O",
+    "1": "I",
+    "2": "Z",
+    "3": "E",
+    "4": "A",
+    "5": "S",
+    "6": "G",
+    "7": "T",
+    "8": "B",
+})
+_OCR_DIGIT_CONFUSIONS = str.maketrans({
+    "O": "0",
+    "I": "1",
+    "Z": "2",
+    "E": "3",
+    "A": "4",
+    "S": "5",
+    "G": "6",
+    "T": "7",
+    "B": "8",
+})
 
 
 def normalize_plate(value: str) -> str:
     """Remove separators commonly used in plate numbers."""
-    return re.sub(r"[^A-Z0-9]", "", value.upper())
+    normalized = str(value).upper()
+    for separator in (" ", "-", ".", "_", "\n", "\r"):
+        normalized = normalized.replace(separator, "")
+    return re.sub(r"[^A-Z0-9]", "", normalized)
+
+
+def _normalize_plate_read(value: str, target: str) -> str:
+    """Correct OCR confusions in the expected letter and numeric plate sections."""
+    candidate = list(normalize_plate(value))
+    for index in range(min(3, len(candidate), len(target))):
+        if target[index].isalpha():
+            candidate[index] = candidate[index].translate(_OCR_LETTER_CONFUSIONS)
+    for index in range(3, min(6, len(candidate), len(target))):
+        if target[index].isdigit():
+            candidate[index] = candidate[index].translate(_OCR_DIGIT_CONFUSIONS)
+    for index in range(6, min(8, len(candidate), len(target))):
+        if target[index].isalpha():
+            candidate[index] = candidate[index].translate(_OCR_LETTER_CONFUSIONS)
+    return "".join(candidate)
 
 
 def _capability() -> tuple[bool, str]:
     if cv2 is None:
-        return False, "OpenCV is missing. Install the optional Visual Forensics dependencies."
-    if pytesseract is None:
-        return False, "The pytesseract Python package is missing. Install requirements-vf.txt."
-    if not shutil.which("tesseract") and os.name == "nt":
-        program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-        installed_engine = Path(program_files) / "Tesseract-OCR" / "tesseract.exe"
-        if installed_engine.is_file():
-            pytesseract.pytesseract.tesseract_cmd = str(installed_engine)
-    try:
-        pytesseract.get_tesseract_version()
-    except pytesseract.TesseractNotFoundError:
-        return False, "The Tesseract OCR engine is not installed or is not on PATH."
-    except (OSError, pytesseract.TesseractError) as exc:
-        return False, f"Tesseract could not start: {exc}"
+        return False, "OpenCV is missing; it is required to decode uploaded video."
+    if not MODEL_PATH.is_file():
+        return False, f"YOLOv8 plate model is missing: {MODEL_PATH.name}."
+    if not PUBLIC_MODEL_PATH.is_file():
+        return False, f"Public YOLOv8 plate fallback is missing: {PUBLIC_MODEL_PATH.name}."
+    if importlib.util.find_spec("ultralytics") is None:
+        return False, "Ultralytics is missing. Install the number plate reader dependencies."
+    if importlib.util.find_spec("paddleocr") is None or importlib.util.find_spec("paddle") is None:
+        return False, "PaddleOCR or PaddlePaddle is missing. Install the number plate reader dependencies."
     return True, ""
 
 
-def _get_plate_cascade() -> Any:
-    global _PLATE_CASCADE, _PLATE_CASCADE_CHECKED
-    if _PLATE_CASCADE_CHECKED:
-        return _PLATE_CASCADE
-    _PLATE_CASCADE_CHECKED = True
-    if cv2 is None:
-        return None
-    cascade_path = Path(cv2.__file__).resolve().parent / "data" / "haarcascade_license_plate_rus_16stages.xml"
-    if cascade_path.is_file():
-        cascade = cv2.CascadeClassifier(str(cascade_path))
-        if not cascade.empty():
-            _PLATE_CASCADE = cascade
-    return _PLATE_CASCADE
+def _load_configured_cameras() -> list[dict[str, str]]:
+    try:
+        payload = json.loads(CAMERA_CONFIG_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("The administrator camera configuration could not be read.") from exc
+    if not isinstance(payload, list):
+        raise ValueError("The administrator camera configuration must be a JSON list.")
 
-
-def _ocr_candidates(image: Any, target: str, psm: int) -> list[float]:
-    config = (
-        f"--oem 3 --psm {psm} "
-        "-c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-    )
-    data = pytesseract.image_to_data(
-        image, config=config, output_type=pytesseract.Output.DICT
-    )
-    texts = data.get("text", [])
-    confidences = data.get("conf", [])
-    groups: dict[tuple[str, str, str, str], list[tuple[str, float]]] = {}
-    found: list[float] = []
-    for index, raw_text in enumerate(texts):
-        text = normalize_plate(str(raw_text))
-        if not text:
-            continue
+    cameras: list[dict[str, str]] = []
+    camera_ids: set[str] = set()
+    for index, item in enumerate(payload, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Camera entry {index} must be an object.")
+        camera_id = item.get("id")
+        name = item.get("name")
+        rtsp_url = item.get("rtsp_url")
+        if (
+            not isinstance(camera_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", camera_id)
+        ):
+            raise ValueError(f"Camera entry {index} has an invalid id.")
+        if camera_id in camera_ids:
+            raise ValueError(f"Camera entry {index} has a duplicate id.")
+        if not isinstance(name, str) or not name.strip() or len(name) > 120:
+            raise ValueError(f"Camera entry {index} has an invalid name.")
+        if not isinstance(rtsp_url, str) or not rtsp_url or len(rtsp_url) > 2048:
+            raise ValueError(f"Camera entry {index} has an invalid RTSP URL.")
         try:
-            confidence = float(confidences[index])
-        except (IndexError, TypeError, ValueError):
-            confidence = -1
-        if text == target:
-            found.append(confidence)
-        key = tuple(str(data.get(field, [""] * len(texts))[index])
-                    for field in ("page_num", "block_num", "par_num", "line_num"))
-        groups.setdefault(key, []).append((text, confidence))
-
-    for words in groups.values():
-        for start in range(len(words)):
-            combined = ""
-            group_confidence = 100.0
-            for end in range(start, min(start + 3, len(words))):
-                combined += words[end][0]
-                group_confidence = min(group_confidence, words[end][1])
-                if combined == target and end > start:
-                    found.append(group_confidence)
-    return found
+            parsed_url = urllib.parse.urlsplit(rtsp_url)
+            valid_rtsp_url = (
+                parsed_url.scheme in {"rtsp", "rtsps"}
+                and bool(parsed_url.hostname)
+                and not parsed_url.fragment
+            )
+        except ValueError:
+            valid_rtsp_url = False
+        if not valid_rtsp_url:
+            raise ValueError(f"Camera entry {index} has an invalid RTSP URL.")
+        camera_ids.add(camera_id)
+        cameras.append({
+            "id": camera_id,
+            "name": name.strip(),
+            "rtsp_url": rtsp_url,
+        })
+    return cameras
 
 
-def _frame_matches(frame: Any, target: str) -> list[float]:
-    source_frame = frame
-    height, width = frame.shape[:2]
-    scale = min(1.0, 1920 / max(width, height))
-    if scale < 1:
-        frame = cv2.resize(frame, (round(width * scale), round(height * scale)),
-                           interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    candidates = [frame]
-    cascade = _get_plate_cascade()
-    if cascade is not None:
-        regions = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4,
-                                           minSize=(40, 12))
-        for x, y, region_width, region_height in regions[:20]:
-            padding_x = max(4, round(region_width * 0.1))
-            padding_y = max(4, round(region_height * 0.2))
-            left = max(0, x - padding_x)
-            top = max(0, y - padding_y)
-            right = min(frame.shape[1], x + region_width + padding_x)
-            bottom = min(frame.shape[0], y + region_height + padding_y)
-            candidates.append(frame[top:bottom, left:right])
+def connect_rtsp(rtsp_url: str) -> bool:
+    if cv2 is None:
+        raise RuntimeError("OpenCV is unavailable; camera connections cannot be tested.")
+    capture = cv2.VideoCapture(rtsp_url)
+    try:
+        return bool(capture.isOpened())
+    finally:
+        capture.release()
 
-    matches: list[float] = []
-    for index, candidate in enumerate(candidates):
-        candidate_matches = _ocr_candidates(candidate, target, 11 if index == 0 else 7)
-        if not candidate_matches and index == 0:
-            candidate_matches = _ocr_candidates(candidate, target, 7)
-        matches.extend(candidate_matches)
-    if matches:
-        return matches
 
-    source_height, source_width = source_frame.shape[:2]
-    tile_height = max(1, round(source_height * 0.55))
-    tile_width = max(1, round(source_width * 0.55))
-    top_positions = tuple(dict.fromkeys((0, source_height - tile_height)))
-    left_positions = tuple(dict.fromkeys((0, source_width - tile_width)))
-    for top in top_positions:
-        for left in left_positions:
-            tile = source_frame[top:top + tile_height, left:left + tile_width]
-            tile_matches = _ocr_candidates(tile, target, 11)
-            if not tile_matches:
-                tile_matches = _ocr_candidates(tile, target, 7)
-            if not tile_matches:
-                enlarged = cv2.resize(
-                    tile,
-                    (tile.shape[1] * 2, tile.shape[0] * 2),
-                    interpolation=cv2.INTER_CUBIC,
+def _get_models() -> tuple[Any, Any]:
+    global _YOLO_MODEL, _PUBLIC_YOLO_MODEL, _OCR_ENGINE
+    with _MODELS_LOCK:
+        if _YOLO_MODEL is None or _PUBLIC_YOLO_MODEL is None or _OCR_ENGINE is None:
+            from ultralytics import YOLO
+
+            _YOLO_MODEL = YOLO(str(MODEL_PATH))
+            _PUBLIC_YOLO_MODEL = YOLO(str(PUBLIC_MODEL_PATH))
+            _OCR_ENGINE = _PaddleOCRWorker()
+    return [_YOLO_MODEL, _PUBLIC_YOLO_MODEL], _OCR_ENGINE
+
+
+def _ocr_lines(result: Any) -> list[tuple[str, float]]:
+    """Extract recognized text and confidence from PaddleOCR 2.x output."""
+    lines: list[tuple[str, float]] = []
+    if not result:
+        return lines
+    if all(
+        isinstance(line, (list, tuple))
+        and len(line) == 2
+        and isinstance(line[0], str)
+        for line in result
+    ):
+        for text, confidence in result:
+            try:
+                lines.append((text.strip(), float(confidence)))
+            except (TypeError, ValueError):
+                continue
+        return lines
+    for page in result:
+        if not page:
+            continue
+        for line in page:
+            if not isinstance(line, (list, tuple)) or len(line) < 2:
+                continue
+            recognition = line[1]
+            if not isinstance(recognition, (list, tuple)) or not recognition:
+                continue
+            text = str(recognition[0] or "").strip()
+            try:
+                confidence = float(recognition[1]) if len(recognition) > 1 else 0.0
+            except (TypeError, ValueError):
+                confidence = 0.0
+            if text:
+                lines.append((text, confidence))
+    return lines
+
+
+def _paddle_ocr_worker(connection: Any) -> None:
+    try:
+        opencv = cv2
+        if opencv is None:
+            raise RuntimeError("OpenCV is unavailable in the PaddleOCR worker.")
+        from ultralytics import YOLO
+        _ = YOLO
+        os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
+        from paddleocr import PaddleOCR
+
+        engine = PaddleOCR(use_angle_cls=False, lang="en", show_log=False)
+        connection.send(("ready", ""))
+    except Exception as exc:
+        connection.send(("error", f"{type(exc).__name__}: {exc}"))
+        connection.close()
+        return
+
+    while True:
+        try:
+            image_bytes = connection.recv()
+        except EOFError:
+            break
+        if image_bytes is None:
+            break
+        try:
+            import numpy as np
+
+            image = opencv.imdecode(
+                np.frombuffer(image_bytes, dtype=np.uint8), opencv.IMREAD_COLOR
+            )
+            if image is None:
+                raise ValueError("Could not decode the plate crop for OCR.")
+            connection.send(("result", _ocr_lines(engine.ocr(image, cls=False))))
+        except Exception as exc:
+            connection.send(("error", f"{type(exc).__name__}: {exc}"))
+    connection.close()
+
+
+class _PaddleOCRWorker:
+    def __init__(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        self._connection, child_connection = context.Pipe()
+        self._process = context.Process(
+            target=_paddle_ocr_worker, args=(child_connection,), daemon=True
+        )
+        self._process.start()
+        child_connection.close()
+        if not self._connection.poll(180):
+            self._connection.close()
+            if self._process.is_alive():
+                self._process.terminate()
+                self._process.join(timeout=5)
+            raise TimeoutError("PaddleOCR did not finish starting within 180 seconds.")
+        status, message = self._connection.recv()
+        if status != "ready":
+            self._connection.close()
+            self._process.join(timeout=5)
+            raise RuntimeError(f"PaddleOCR worker failed to initialize: {message}")
+        self._lock = threading.Lock()
+
+    def ocr(self, image: Any, cls: bool = False) -> list[tuple[str, float]]:
+        _ = cls
+        opencv = cv2
+        if opencv is None:
+            raise RuntimeError("OpenCV is required to send a plate crop to OCR.")
+        encoded_ok, encoded = opencv.imencode(
+            ".jpg", image, [int(opencv.IMWRITE_JPEG_QUALITY), 95]
+        )
+        if not encoded_ok:
+            raise RuntimeError("Could not encode the plate crop for OCR.")
+        with self._lock:
+            if not self._process.is_alive():
+                raise RuntimeError("The PaddleOCR worker process is not running.")
+            self._connection.send(encoded.tobytes())
+            if not self._connection.poll(120):
+                self._process.terminate()
+                self._process.join(timeout=5)
+                raise TimeoutError("PaddleOCR did not return a result within 120 seconds.")
+            status, result = self._connection.recv()
+            if status != "result":
+                raise RuntimeError(f"PaddleOCR failed to process a plate crop: {result}")
+            return result
+
+
+def _is_similar_plate(target: str, candidate: str) -> bool:
+    if not 3 <= len(candidate) <= 12 or abs(len(target) - len(candidate)) > 2:
+        return False
+    return difflib.SequenceMatcher(None, target, candidate).ratio() >= 0.75
+
+
+def _enhance_plate_crop(plate_crop: Any) -> Any:
+    """Upscale a plate crop and locally improve luminance contrast for OCR."""
+    height, width = plate_crop.shape[:2]
+    enlarged = cv2.resize(
+        plate_crop, (width * 2, height * 2), interpolation=cv2.INTER_CUBIC
+    )
+    lab = cv2.cvtColor(enlarged, cv2.COLOR_BGR2LAB)
+    lightness, green_red, blue_yellow = cv2.split(lab)
+    lightness = cv2.createCLAHE(
+        clipLimit=2.0, tileGridSize=(8, 8)
+    ).apply(lightness)
+    enhanced_lab = cv2.merge((lightness, green_red, blue_yellow))
+    return cv2.cvtColor(enhanced_lab, cv2.COLOR_LAB2BGR)
+
+
+def _threshold_plate_crop(plate_crop: Any) -> Any:
+    """Create a high-contrast fallback for small, low-confidence plate text."""
+    enlarged = _enhance_plate_crop(plate_crop)
+    grayscale = cv2.cvtColor(enlarged, cv2.COLOR_BGR2GRAY)
+    _, binary = cv2.threshold(
+        grayscale, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+    if float(binary.mean()) < 127:
+        binary = cv2.bitwise_not(binary)
+    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+
+
+def _analyze_frame(
+    frame: Any, target: str
+) -> tuple[list[dict[str, Any]], int, int]:
+    models, ocr = _get_models()
+    if not isinstance(models, (list, tuple)):
+        models = [models]
+    candidates: dict[str, dict[str, Any]] = {}
+    yolo_detections = 0
+    ocr_read_detections = 0
+    for model in models:
+        predictions = model.predict(
+            source=frame,
+            imgsz=YOLO_IMAGE_SIZE,
+            conf=YOLO_CONFIDENCE,
+            iou=0.5,
+            max_det=50,
+            verbose=False,
+        )
+        if not predictions or predictions[0].boxes is None:
+            continue
+
+        for x1, y1, x2, y2 in predictions[0].boxes.xyxy.tolist():
+            left, top = max(0, int(x1)), max(0, int(y1))
+            right, bottom = min(frame.shape[1], int(x2)), min(frame.shape[0], int(y2))
+            if right <= left or bottom <= top:
+                continue
+            yolo_detections += 1
+            plate_crop = frame[top:bottom, left:right]
+            best_ocr_confidence = 0.0
+            ocr_read_detected = False
+            for attempt in range(3):
+                if attempt == 1:
+                    ocr_crop = _enhance_plate_crop(plate_crop)
+                elif attempt == 2:
+                    if best_ocr_confidence >= 0.85:
+                        break
+                    ocr_crop = _threshold_plate_crop(plate_crop)
+                else:
+                    ocr_crop = plate_crop
+                ocr_lines = _ocr_lines(ocr.ocr(ocr_crop, cls=False))
+                ocr_read_detected = ocr_read_detected or bool(ocr_lines)
+                best_ocr_confidence = max(
+                    [best_ocr_confidence, *(confidence for _, confidence in ocr_lines)]
                 )
-                tile_matches = _ocr_candidates(enlarged, target, 11)
-                if not tile_matches:
-                    tile_matches = _ocr_candidates(enlarged, target, 7)
-            if tile_matches:
-                return tile_matches
-    return []
+                recognized = list(ocr_lines)
+                if len(ocr_lines) > 1:
+                    recognized.append((
+                        " ".join(text for text, _ in ocr_lines),
+                        min(confidence for _, confidence in ocr_lines),
+                    ))
+                for text, confidence in recognized:
+                    normalized = _normalize_plate_read(text, target)
+                    exact = normalized == target
+                    if not exact and not _is_similar_plate(target, normalized):
+                        continue
+                    candidate = {
+                        "detectedPlate": text.strip(),
+                        "normalizedPlate": normalized,
+                        "exact": exact,
+                        "ocrConfidence": round(max(0.0, min(1.0, confidence)) * 100, 1),
+                        "similarity": difflib.SequenceMatcher(None, target, normalized).ratio(),
+                    }
+                    previous = candidates.get(normalized)
+                    if previous is None or (candidate["exact"], candidate["similarity"], candidate["ocrConfidence"]) > (
+                        previous["exact"], previous["similarity"], previous["ocrConfidence"]
+                    ):
+                        candidates[normalized] = candidate
+                    if exact:
+                        break
+                if any(candidate["exact"] for candidate in candidates.values()):
+                    break
+            if ocr_read_detected:
+                ocr_read_detections += 1
+            if any(candidate["exact"] for candidate in candidates.values()):
+                break
+        if any(candidate["exact"] for candidate in candidates.values()):
+            break
+    ordered = sorted(candidates.values(), key=lambda item: (
+        item["exact"], item["similarity"], item["ocrConfidence"]
+    ), reverse=True)
+    if any(candidate["exact"] for candidate in ordered):
+        return [candidate for candidate in ordered if candidate["exact"]][:1], yolo_detections, ocr_read_detections
+    return ordered[:1], yolo_detections, ocr_read_detections
+
+
+def _frame_matches(frame: Any, target: str) -> list[dict[str, Any]]:
+    return _analyze_frame(frame, target)[0]
 
 
 def _job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
@@ -186,11 +431,22 @@ def _job_snapshot(job: dict[str, Any]) -> dict[str, Any]:
         "progress": job["progress"],
         "processedFrames": job["processedFrames"],
         "totalFrames": job["totalFrames"],
+        "yoloDetections": job["yoloDetections"],
+        "ocrReadDetections": job["ocrReadDetections"],
         "plate": job["plate"],
         "location": job["location"],
         "matches": job["matches"] if job["status"] == "complete" else [],
         "error": job["error"],
     }
+
+
+def _combined_sample_count(frame_count: int, first_step: int, retry_step: int) -> int:
+    overlap_step = math.lcm(first_step, retry_step)
+    return (
+        math.ceil(frame_count / first_step)
+        + math.ceil(frame_count / retry_step)
+        - math.ceil(frame_count / overlap_step)
+    )
 
 
 def _scan_video(job_id: str, video_path: str) -> None:
@@ -210,60 +466,122 @@ def _scan_video(job_id: str, video_path: str) -> None:
         duration = frame_count / fps
         if duration > MAX_VIDEO_SECONDS:
             raise ValueError("Videos longer than two hours are not supported.")
-        frame_step = max(1, math.ceil(fps / 4), math.ceil(frame_count / MAX_ANALYZED_FRAMES))
-        total_samples = math.ceil(frame_count / frame_step)
-        target = _JOBS[job_id]["normalizedPlate"]
+        job = _JOBS[job_id]
+        retry_higher_rate = job.get("retryHigherRate", False)
+        frame_step = max(
+            1,
+            math.ceil(fps),
+            math.ceil(frame_count / (MAX_ANALYZED_FRAMES // 2))
+            if retry_higher_rate else math.ceil(frame_count / MAX_ANALYZED_FRAMES),
+        )
+        retry_step = max(1, math.ceil(fps / 2), math.ceil(frame_count / MAX_ANALYZED_FRAMES))
+        total_samples = (
+            _combined_sample_count(frame_count, frame_step, retry_step)
+            if retry_higher_rate else math.ceil(frame_count / frame_step)
+        )
+        while retry_higher_rate and total_samples > MAX_ANALYZED_FRAMES:
+            retry_step += 1
+            total_samples = _combined_sample_count(frame_count, frame_step, retry_step)
+        target = job["normalizedPlate"]
         processed = 0
-        next_allowed_match = -1.0
-        matches: list[dict[str, Any]] = []
-        index = 0
+        yolo_detections = 0
+        ocr_read_detections = 0
+        next_allowed_exact = -1.0
+        next_allowed_similar = -1.0
+        exact_matches: list[dict[str, Any]] = []
+        similar_matches: list[dict[str, Any]] = []
         with _JOBS_LOCK:
             _JOBS[job_id]["totalFrames"] = total_samples
             _JOBS[job_id]["status"] = "scanning"
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
-            if index % frame_step == 0:
-                timestamp = index / fps
-                confidences = _frame_matches(frame, target)
-                processed += 1
-                if confidences and timestamp >= next_allowed_match and len(matches) < MAX_RESULTS:
-                    height, width = frame.shape[:2]
-                    output_scale = min(1.0, 960 / max(width, height))
-                    preview = frame
-                    if output_scale < 1:
-                        preview = cv2.resize(frame, (round(width * output_scale), round(height * output_scale)),
-                                             interpolation=cv2.INTER_AREA)
-                    encoded_ok, encoded = cv2.imencode(
-                        ".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 82]
-                    )
-                    matches.append({
-                        "timestampSeconds": round(timestamp, 2),
-                        "timestamp": time.strftime("%H:%M:%S", time.gmtime(timestamp)),
-                        "ocrConfidence": round(max(0.0, max(confidences)), 1),
-                        "frameJpeg": base64.b64encode(encoded.tobytes()).decode("ascii") if encoded_ok else "",
-                    })
-                    next_allowed_match = timestamp + 3
-                with _JOBS_LOCK:
-                    job = _JOBS[job_id]
-                    job["processedFrames"] = processed
-                    job["progress"] = min(99, round(index * 100 / frame_count))
-                    job["matches"] = matches.copy()
-            index += 1
-        if index == 0:
+
+        def scan_samples(sample_step: int, skip_step: int | None = None) -> int:
+            nonlocal processed, yolo_detections, ocr_read_detections
+            nonlocal next_allowed_exact, next_allowed_similar
+            index = 0
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                stop_after_exact = False
+                if index % sample_step == 0 and (skip_step is None or index % skip_step != 0):
+                    timestamp = index / fps
+                    candidates, frame_detections, frame_ocr_reads = _analyze_frame(frame, target)
+                    stop_after_exact = bool(candidates and candidates[0]["exact"])
+                    yolo_detections += frame_detections
+                    ocr_read_detections += frame_ocr_reads
+                    processed += 1
+                    if candidates:
+                        candidate = candidates[0]
+                        next_allowed = next_allowed_exact if candidate["exact"] else next_allowed_similar
+                        if timestamp >= next_allowed:
+                            height, width = frame.shape[:2]
+                            output_scale = min(1.0, 960 / max(width, height))
+                            preview = frame
+                            if output_scale < 1:
+                                preview = cv2.resize(frame, (round(width * output_scale), round(height * output_scale)),
+                                                     interpolation=cv2.INTER_AREA)
+                            encoded_ok, encoded = cv2.imencode(
+                                ".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 82]
+                            )
+                            match = {
+                                "timestampSeconds": round(timestamp, 2),
+                                "timestamp": time.strftime("%H:%M:%S", time.gmtime(timestamp)),
+                                "detectedPlate": candidate["detectedPlate"],
+                                "normalizedPlate": candidate["normalizedPlate"],
+                                "exact": candidate["exact"],
+                                "similarity": round(candidate["similarity"], 3),
+                                "ocrConfidence": candidate["ocrConfidence"],
+                                "frameJpeg": base64.b64encode(encoded.tobytes()).decode("ascii") if encoded_ok else "",
+                            }
+                            result_group = exact_matches if candidate["exact"] else similar_matches
+                            if len(result_group) < MAX_RESULTS:
+                                result_group.append(match)
+                            if candidate["exact"]:
+                                next_allowed_exact = timestamp + 3
+                            else:
+                                next_allowed_similar = timestamp + 3
+                    with _JOBS_LOCK:
+                        job = _JOBS[job_id]
+                        job["processedFrames"] = processed
+                        job["yoloDetections"] = yolo_detections
+                        job["ocrReadDetections"] = ocr_read_detections
+                        job["progress"] = min(99, round(processed * 100 / total_samples))
+                        job["matches"] = (exact_matches or similar_matches).copy()
+                if stop_after_exact:
+                    index += 1
+                    break
+                index += 1
+            return index
+
+        frame_total = scan_samples(frame_step)
+        if frame_total == 0:
             raise ValueError("The video contains no readable frames.")
+        if retry_higher_rate and not exact_matches:
+            capture.release()
+            capture = cv2.VideoCapture(video_path)
+            if not capture.isOpened():
+                raise ValueError("The video could not be reopened for the higher-rate retry.")
+            with _JOBS_LOCK:
+                _JOBS[job_id]["status"] = "retrying"
+            scan_samples(retry_step, frame_step)
+        if exact_matches:
+            total_samples = processed
         with _JOBS_LOCK:
             job = _JOBS[job_id]
             job["status"] = "complete"
             job["progress"] = 100
             job["processedFrames"] = processed
             job["totalFrames"] = total_samples
-            job["matches"] = matches
+            job["yoloDetections"] = yolo_detections
+            job["ocrReadDetections"] = ocr_read_detections
+            job["matches"] = exact_matches or similar_matches
             job["completedAt"] = time.time()
         audit_event(job["owner"], "NUMBER PLATE VIDEO SEARCH COMPLETED",
                     "Completed an authorized video OCR search", "—",
-                    {"jobId": job_id, "matchCount": len(matches)})
+                    {"jobId": job_id, "matchCount": len(job["matches"]),
+                     "exactMatchCount": len(exact_matches),
+                     "yoloDetectionCount": yolo_detections,
+                     "ocrReadDetectionCount": ocr_read_detections})
     except Exception as exc:
         with _JOBS_LOCK:
             job = _JOBS.get(job_id)
@@ -418,7 +736,7 @@ def _parse_video_multipart(
                     if video_size > MAX_UPLOAD_BYTES:
                         raise ValueError("Video upload must be no larger than 200 MB.")
                     file_handle.write(chunk)
-                elif name in {"plate", "location"}:
+                elif name in {"plate", "location", "retryHigherRate"}:
                     if len(field_bytes) + len(chunk) > 4096:
                         raise ValueError(f"The {name} field is too long.")
                     field_bytes.extend(chunk)
@@ -428,7 +746,7 @@ def _parse_video_multipart(
             finally:
                 if file_handle is not None:
                     file_handle.close()
-            if name in {"plate", "location"}:
+            if name in {"plate", "location", "retryHigherRate"}:
                 if name in fields:
                     raise ValueError(f"Provide the {name} field only once.")
                 fields[name] = field_bytes.decode("utf-8", "replace").strip()
@@ -443,9 +761,19 @@ def _parse_video_multipart(
 
 
 def handle_get(handler: Any, path: str) -> bool:
-    if not path.startswith("/api/plate-search/"):
+    if path != "/api/camera/list" and not path.startswith("/api/plate-search/"):
         return False
     if handler._require_case_staff() is None:
+        return True
+    if path == "/api/camera/list":
+        try:
+            cameras = _load_configured_cameras()
+        except ValueError as exc:
+            _reject(handler, 500, str(exc))
+            return True
+        handler._json(200, {
+            "cameras": [{"id": camera["id"], "name": camera["name"]} for camera in cameras]
+        })
         return True
     if path == "/api/plate-search/capability":
         available, message = _capability()
@@ -473,6 +801,43 @@ def handle_get(handler: Any, path: str) -> bool:
 
 
 def handle_post(handler: Any, path: str) -> bool:
+    if path == "/api/camera/connect":
+        if handler._require_case_staff() is None:
+            return True
+        if cv2 is None:
+            _reject(handler, 503, "OpenCV is unavailable; camera connections cannot be tested.")
+            return True
+        try:
+            payload = handler._body()
+        except (ValueError, json.JSONDecodeError) as exc:
+            _reject(handler, 400, f"Invalid request body: {exc}")
+            return True
+        camera_id = payload.get("camera_id")
+        if not isinstance(camera_id, str) or not camera_id:
+            _reject(handler, 400, "Select a configured camera.")
+            return True
+        try:
+            cameras = _load_configured_cameras()
+        except ValueError as exc:
+            _reject(handler, 500, str(exc))
+            return True
+        camera = next((item for item in cameras if item["id"] == camera_id), None)
+        if camera is None:
+            _reject(handler, 404, "That camera is not in the administrator-configured list.")
+            return True
+
+        try:
+            connected = connect_rtsp(camera["rtsp_url"])
+        except Exception as exc:
+            print(f"[plate-reader] Camera connection test failed: {type(exc).__name__}")
+            handler._json(200, {"status": "failed", "error": "Could not open stream."})
+            return True
+        if connected:
+            handler._json(200, {"status": "connected"})
+        else:
+            handler._json(200, {"status": "failed", "error": "Could not open stream."})
+        return True
+
     if path != "/api/plate-search":
         return False
     if handler._require_case_staff() is None:
@@ -521,6 +886,10 @@ def handle_post(handler: Any, path: str) -> bool:
 
     plate = fields.get("plate", "")
     location = fields.get("location", "")
+    retry_higher_rate_value = fields.get("retryHigherRate", "")
+    if retry_higher_rate_value not in {"", "true"}:
+        return reject_upload(400, "The higher-rate retry option is invalid.")
+    retry_higher_rate = retry_higher_rate_value == "true"
     normalized_plate = normalize_plate(plate)
     if not 3 <= len(normalized_plate) <= 12 or not re.fullmatch(r"[A-Za-z0-9 -]+", plate):
         return reject_upload(400, "Enter a plate number containing 3 to 12 letters or digits.")
@@ -531,7 +900,7 @@ def handle_post(handler: Any, path: str) -> bool:
 
     _cleanup_jobs()
     with _JOBS_LOCK:
-        active_jobs = sum(job["status"] in {"queued", "scanning"} for job in _JOBS.values())
+        active_jobs = sum(job["status"] in {"queued", "scanning", "retrying"} for job in _JOBS.values())
         if active_jobs >= 3:
             return reject_upload(429, "The video-search queue is full. Wait for a current search to finish.")
         job_id = f"PL-{uuid.uuid4().hex[:12].upper()}"
@@ -540,7 +909,10 @@ def handle_post(handler: Any, path: str) -> bool:
         _JOBS[job_id] = {
             "id": job_id, "owner": who, "plate": plate.strip(), "normalizedPlate": normalized_plate,
             "location": location, "status": "queued", "progress": 0, "processedFrames": 0,
-            "totalFrames": 0, "matches": [], "error": "", "createdAt": now,
+            "totalFrames": 0, "yoloDetections": 0, "ocrReadDetections": 0,
+            "matches": [], "error": "",
+            "retryHigherRate": retry_higher_rate,
+            "createdAt": now,
             "completedAt": 0,
         }
 

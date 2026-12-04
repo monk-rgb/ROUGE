@@ -1,0 +1,7 @@
+[
+  {
+    "id": "gate-1",
+    "name": "Gate 1 - Entry",
+    "rtsp_url": "rtsp://username:password@192.0.2.10:554/stream1"
+  }
+]
